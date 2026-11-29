@@ -1398,10 +1398,13 @@ export class Beckon {
     const tool = payload?.tool_name ?? 'unknown tool';
     const input = payload?.tool_input ?? {};
     if (kind === 'pre') {
-      const rule = matchRule(tool, input, project?.alwaysAsk ?? [], project?.autoAllow ?? [], project?.sqlReadFunctions ?? []);
-      if (rule) return this.ask(key, t, run, tool, input, rule.label, false);
+      const rule = matchRule(tool, input, project?.alwaysAsk ?? [], project?.autoAllow ?? [], project?.sqlReadFunctions ?? [], t.allowedKinds ?? []);
+      if (rule && !rule.covered) return this.ask(key, t, run, tool, input, rule.label, false, rule);
+      // A kind of command the person allowed for the rest of this thread runs as if they had
+      // pressed Allow again, and the card says so.
+      if (rule) run.progress.addTask(`approval-${randomUUID()}`, `Approval: ${rule.label}`, 'complete', 'allowed for this thread earlier');
       const area = project && !t.allowAll ? outsideArea(tool, input, this.scopeOf(t, project)) : null;
-      if (!area) return { decision: 'none' };
+      if (!area) return rule ? { decision: 'allow', message: 'Allowed in Slack for the rest of this thread.' } : { decision: 'none' };
       const shown = area.startsWith(homedir() + '/') ? `~${area.slice(homedir().length)}` : area;
       const res = await this.ask(key, t, run, tool, input, `reaches outside the ${project.name} project (${shown})`, false);
       if (res.decision === 'allow') {
@@ -1573,7 +1576,10 @@ export class Beckon {
     return result;
   }
 
-  async ask(key, t, run, tool, input, label, offerAllowAll) {
+  // `rule`: the always-ask rule behind the question. When it names a kind of command, one more
+  // button allows that kind for the rest of the thread, so a test or a build that is run again
+  // and again is asked about once.
+  async ask(key, t, run, tool, input, label, offerAllowAll, rule = null) {
     const id = randomUUID();
     const text = inputText(tool, input);
     const shown = text.length > 2400 ? text.slice(0, 2400) + '\n…' : text;
@@ -1582,6 +1588,8 @@ export class Beckon {
     const body = `:raised_hand: ${mentions} approval needed: ${escapeMrkdwn(label)}\n${what}`;
     const buttons = [button('Allow', 'beckon_allow', id, 'primary')];
     if (offerAllowAll) buttons.push(button('Allow everything in this thread', 'beckon_allow_all', id));
+    const phrase = rule?.kind ? (rule.phrase.length > 40 ? `${rule.phrase.slice(0, 39)}…` : rule.phrase) : null;
+    if (phrase) buttons.push(button(`Allow every "${phrase}" in this thread`, 'beckon_allow_kind', id));
     buttons.push(button('Deny', 'beckon_deny', id, 'danger'));
 
     const posted = await this.post(t.channel, t.threadTs, `Approval needed: ${label}`, [section(body), { type: 'actions', elements: buttons }]);
@@ -1593,11 +1601,11 @@ export class Beckon {
       const minutes = this.config.approvalTimeoutMinutes;
       const timer = setTimeout(() => this.settleApproval(id, 'deny', null, { timedOut: true }), minutes * 60_000);
       timer.unref?.();
-      this.approvals.set(id, { resolve, key, channel: t.channel, ts: posted.ts, body, timer, label, step });
+      this.approvals.set(id, { resolve, key, channel: t.channel, ts: posted.ts, body, timer, label, step, kind: rule?.kind ?? null, phrase });
     });
   }
 
-  async settleApproval(id, decision, user, { allowAll = false, timedOut = false, reason = null } = {}) {
+  async settleApproval(id, decision, user, { allowAll = false, allowKind = false, timedOut = false, reason = null } = {}) {
     const a = this.approvals.get(id);
     if (!a) return false;
     this.approvals.delete(id);
@@ -1607,6 +1615,12 @@ export class Beckon {
       t.allowAll = true;
       this.state.save();
     }
+    const kind = allowKind && decision === 'allow' && t ? a.kind : null;
+    if (kind && !(t.allowedKinds ??= []).includes(kind)) {
+      t.allowedKinds.push(kind);
+      this.state.save();
+    }
+    const more = allowAll ? ', with everything else in this thread' : kind ? `, with every "${a.phrase}" in this thread` : '';
     const run = this.running.get(a.key);
     if (run && run.status === 'waiting' && ![...this.approvals.values()].some((x) => x.key === a.key)) {
       run.status = 'working';
@@ -1615,7 +1629,7 @@ export class Beckon {
     let note;
     if (timedOut) note = `no answer in ${this.config.approvalTimeoutMinutes} minutes, so denied`;
     else if (reason) note = `denied: ${reason}`;
-    else if (decision === 'allow') note = `allowed in Slack${allowAll ? ', with everything else in this thread' : ''}`;
+    else if (decision === 'allow') note = `allowed in Slack${more}`;
     else note = 'denied in Slack';
     if (a.step) {
       a.step.status = decision === 'allow' ? 'complete' : 'error';
@@ -1627,7 +1641,7 @@ export class Beckon {
       .catch((e) => this.log(`Could not remove the approval message: ${e.message}`));
 
     if (decision === 'allow') {
-      a.resolve({ decision: 'allow', message: `Approved in Slack by ${user}.` });
+      a.resolve({ decision: 'allow', message: `Approved in Slack by ${user}${kind ? `, with every "${a.phrase}" for the rest of this thread` : ''}.` });
     } else {
       const why = timedOut ? 'Nobody answered the approval request in Slack in time.' : reason ?? 'The user denied this in Slack.';
       a.resolve({ decision: 'deny', message: `${why} Do not reach the same result another way; say what you needed and stop.` });
@@ -1656,8 +1670,9 @@ export class Beckon {
         return this.stop(action.value, user);
       case 'beckon_allow':
       case 'beckon_allow_all':
+      case 'beckon_allow_kind':
       case 'beckon_deny': {
-        const settled = await this.settleApproval(action.value, action.action_id === 'beckon_deny' ? 'deny' : 'allow', user, { allowAll: action.action_id === 'beckon_allow_all' });
+        const settled = await this.settleApproval(action.value, action.action_id === 'beckon_deny' ? 'deny' : 'allow', user, { allowAll: action.action_id === 'beckon_allow_all', allowKind: action.action_id === 'beckon_allow_kind' });
         // A button from a run that no longer exists (beckon restarted or stopped while it waited):
         // say so instead of doing nothing.
         if (!settled && payload.channel?.id && payload.message?.ts) {

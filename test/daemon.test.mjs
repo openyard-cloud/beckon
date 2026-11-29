@@ -217,6 +217,45 @@ test('project rules ask too; harmless commands run without asking', async () => 
   await close();
 });
 
+test('"Allow every ... in this thread" asks once for a kind of command, in that thread only', async () => {
+  const { beckon, slack, done, close } = await setup();
+  const asks = () => slack.posts().filter((p) => p.text?.startsWith('Approval needed'));
+  const first = mention('RUN:pnpm exec playwright test tests/a.spec.ts');
+  await beckon.handleEvent(first);
+  await waitFor(() => approvalId(slack, 'beckon_allow_kind'));
+  const offer = asks()[0].blocks[1].elements.find((e) => e.action_id === 'beckon_allow_kind');
+  assert.equal(offer.text.text, 'Allow every "playwright test" in this thread');
+  await beckon.handleInteractive(click('beckon_allow_kind', offer.value));
+  await done();
+  const key = Object.keys(beckon.state.threads)[0];
+  assert.equal(beckon.state.threads[key].allowedKinds.length, 1);
+  const step = slack.posts().at(-1).blocks[0].tasks.find((x) => x.title.startsWith('Approval:'));
+  assert.match(step.output.elements[0].elements[0].text, /allowed in Slack, with every "playwright test" in this thread/);
+
+  // The same kind again, with other arguments: it runs, and the card says why nobody was asked.
+  await beckon.handleEvent(msg({ text: 'RUN:npx playwright test tests/b.spec.ts --headed', thread_ts: first.ts }));
+  await done();
+  assert.ok(slack.texts().includes('ran npx playwright test tests/b.spec.ts --headed'));
+  assert.equal(asks().length, 1);
+  const again = slack.posts().at(-1).blocks[0].tasks.find((x) => x.title.startsWith('Approval:'));
+  assert.match(again.output.elements[0].elements[0].text, /allowed for this thread earlier/);
+
+  // Another kind in the same thread still asks, also next to the allowed one.
+  await beckon.handleEvent(msg({ text: 'RUN:npx playwright test && npx vercel --prod', thread_ts: first.ts }));
+  await waitFor(() => asks().length === 2);
+  assert.match(asks()[1].blocks[0].text.text, /deploy or change production/);
+  const deny = (ask) => click('beckon_deny', ask.blocks[1].elements.find((e) => e.action_id === 'beckon_deny').value);
+  await beckon.handleInteractive(deny(asks()[1]));
+  await done();
+
+  // Another thread starts from nothing.
+  await beckon.handleEvent(mention('RUN:npx playwright test'));
+  await waitFor(() => asks().length === 3);
+  await beckon.handleInteractive(deny(asks()[2]));
+  await done();
+  await close();
+});
+
 test('looking into a folder outside the project waits for the button, once per folder and thread', async () => {
   const { beckon, slack, done, close, home } = await setup();
   const neighbour = tempDir('beckon-other-');

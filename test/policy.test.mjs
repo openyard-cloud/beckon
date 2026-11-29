@@ -206,10 +206,59 @@ test('does not ask when a risky name only appears in a path, a pattern or a mess
 
 test('project rules add to the defaults', () => {
   const extra = [{ tool: '^Bash$', match: 'playwright test', label: 'tests hit production' }];
-  assert.deepEqual(bash('pnpm exec playwright test', extra), { label: 'tests hit production' });
+  assert.equal(bash('pnpm exec playwright test', extra).label, 'tests hit production');
   assert.equal(bash('pnpm exec playwright test'), null);
   const writeRule = [{ tool: '^(Edit|Write)$', match: 'migrations/', label: 'migration file' }];
   assert.ok(matchRule('Write', { file_path: 'db/migrations/1.sql' }, writeRule));
+});
+
+test('a search for the words of a rule does not ask; running them still does', () => {
+  const extra = [
+    { tool: '^Bash$', match: String.raw`\btest:(e2e|api)\b`, label: 'project rule' },
+    { tool: '^Bash$', match: String.raw`\bplaywright\s+test\b`, label: 'project rule' },
+  ];
+  for (const c of [
+    'cat package.json | grep -n "test:api\\|vitest" ; ls tests/package.json 2>/dev/null',
+    `grep -n '"test:api"\\|"test:e2e"' package.json; ls tests/.env* 2>/dev/null`,
+    'grep -n "test:api\\"" apps/api/package.json; grep -n "api.spec\\|vitest" docs/testing.md | head -8',
+    'rg "playwright test" -g "*.md" && LC_ALL=C grep -c "playwright test" README.md',
+    'grep -rn psql docs',
+  ]) assert.equal(bash(c, extra), null, c);
+  for (const c of [
+    'grep -q e2e package.json && pnpm test:e2e',
+    'grep -n "test:api" package.json; cd apps/api && pnpm test:api',
+    'grep -l spec tests | xargs npx playwright test',
+    'grep "$(pnpm test:api)" out.txt',
+    'grep x f & pnpm test:api',
+    'rg --pre "pnpm test:api" x',
+    'grep -c users <(psql -c "select 1")',
+  ]) assert.ok(bash(c, extra), c);
+});
+
+test('a kind of command can be allowed for the rest of a thread', () => {
+  const extra = [{ tool: '^Bash$', match: String.raw`\bplaywright\s+test\b`, label: 'project rule' }];
+  const kind = (c, allowed) => matchRule('Bash', { command: c }, extra, [], [], allowed);
+  const patch = kind('cd apps/mobile && JAVA_HOME=/x shorebird patch android --release-version 1.0.77+114 2>&1 | tail -5');
+  assert.deepEqual([patch.kind, patch.phrase], ['release::shorebird patch', 'shorebird patch']);
+  assert.equal(kind('LANDING_BASE_URL=http://localhost:3003 npx playwright  test -c x.config.ts a.spec.ts', []).phrase, 'playwright test');
+  assert.equal(kind('npx vercel --prod').phrase, 'vercel --prod');
+
+  // Allowed kinds are not asked about again, whatever the arguments.
+  const allowed = [patch.kind];
+  assert.deepEqual(kind('shorebird patch ios --release-version 1.0.77+114', allowed), { label: 'release an app or push a patch to users', covered: true });
+  // Another command under the same rule is another kind.
+  assert.equal(kind('shorebird release ios', allowed).phrase, 'shorebird release');
+  assert.equal(kind('xcrun altool --upload-app -f x.ipa', allowed).phrase, 'xcrun altool --upload');
+  assert.equal(kind('npx vercel remove site', ['deploy::vercel --prod']).phrase, 'vercel remove');
+  // An allowed kind next to one that is not: the other one is what gets asked.
+  assert.equal(kind('shorebird patch ios && shorebird release ios', allowed).phrase, 'shorebird release');
+  assert.equal(kind('shorebird patch ios && npx vercel --prod', allowed).label, 'deploy or change production');
+  // Two new kinds in one command: this command only.
+  assert.equal(kind('shorebird patch ios && shorebird release ios').kind, null);
+  // Deleting, direct database access and infrastructure are asked every time.
+  for (const c of ['sudo rm -rf /x', 'rm -rf ~/x', 'psql -c "select 1"', 'terraform apply']) assert.equal(kind(c).kind, null, c);
+  // And so is everything that is not a command.
+  assert.equal(matchRule('mcp__supabase__apply_migration', { name: 'x' }).kind, null);
 });
 
 test('a SELECT calling a function the project vouches for is a read', () => {
