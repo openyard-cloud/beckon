@@ -14,6 +14,7 @@ test('first turn names the session, later turns resume it', () => {
   assert.equal(hooks.PreToolUse[0].hooks[0].command, '"/n o/node" "/x/hook.mjs" pre');
   assert.equal(hooks.PermissionRequest[0].hooks[0].timeout, 3660);
   assert.equal(hooks.Stop[0].hooks[0].command, '"/n o/node" "/x/hook.mjs" stop');
+  assert.deepEqual(hooks.Elicitation[0], { matcher: '*', hooks: [{ type: 'command', command: '"/n o/node" "/x/hook.mjs" elicit', timeout: 3660 }] });
   assert.equal(settings.autoCompactWindow, undefined, 'no window: Claude keeps its own');
   assert.equal(hookSettings({ nodePath: 'n', hookScript: 'h', timeoutSeconds: 1, contextWindow: 200_000 }).autoCompactWindow, 200_000);
   const withMcp = claudeArgs({ sessionId: 'S', resume: true, settings, mcpConfig: '/x/mcp.json' });
@@ -57,6 +58,11 @@ test('takes messages while it runs, and closes its input once nothing works in t
   assert.equal(bg.text, 'all done');
   const plain = await runClaude({ bin: FAKE_CLAUDE, args: [], cwd: process.cwd(), env: process.env, prompt: 'hello' });
   assert.equal(plain.text, 'echo: hello', 'a run ends at its result');
+});
+
+test("a connector's question that no hook answered is declined, so the run cannot wait on it for ever", async () => {
+  const res = await runClaude({ bin: FAKE_CLAUDE, args: [], cwd: process.cwd(), env: process.env, prompt: 'CONFIRMONLY' });
+  assert.equal(res.text, 'confirm: decline (host)');
 });
 
 test('reports a missing binary as an error instead of throwing', async () => {

@@ -12,6 +12,8 @@ export function hookSettings({ nodePath, hookScript, timeoutSeconds, contextWind
       PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: command('pre'), timeout: timeoutSeconds }] }],
       PermissionRequest: [{ matcher: '*', hooks: [{ type: 'command', command: command('permission'), timeout: timeoutSeconds }] }],
       Stop: [{ hooks: [{ type: 'command', command: command('stop'), timeout: 30 }] }],
+      // A connector that asks the person to confirm in the middle of a tool call (every server).
+      Elicitation: [{ matcher: '*', hooks: [{ type: 'command', command: command('elicit'), timeout: timeoutSeconds }] }],
     },
     ...(contextWindow > 0 ? { autoCompactWindow: contextWindow } : {}),
   };
@@ -54,6 +56,10 @@ export function childEnv(base, extra, { allowApiKey = false } = {}) {
 
 // One stream-json input line: a user message.
 export const userMessage = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n';
+
+// One stream-json input line: "no" to a connector's question (an MCP elicitation) that reached
+// beckon as a control request, which happens when no hook answered it.
+export const declineElicitation = (requestId) => JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response: { action: 'decline' } } }) + '\n';
 
 // Run one turn of claude and resolve with its final result. Events are passed to onEvent as
 // they arrive. Aborting the signal stops the process (SIGTERM, then SIGKILL after 5 seconds).
@@ -138,6 +144,11 @@ export function runClaude({ bin = 'claude', args, cwd, env, prompt, onEvent = ()
       // With subagents in the background a run ends with several results, the last ones often
       // empty: keep the last one that says something.
       if (event.type === 'result' && (event.result || !result?.result)) result = event;
+      // Claude Code waits for an answer to this for as long as the run lives, with the tool call
+      // open. The Elicitation hook answers first; this is for when the hook could not.
+      if (event.type === 'control_request' && event.request?.subtype === 'elicitation' && event.request_id) {
+        try { child.stdin.write(declineElicitation(event.request_id)); } catch { /* already gone */ }
+      }
       if (event.type === 'assistant') clearTimeout(idleTimer);
       if (event.type === 'result') {
         sawResult = true;

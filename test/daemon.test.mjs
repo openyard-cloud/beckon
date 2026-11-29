@@ -217,6 +217,136 @@ test('project rules ask too; harmless commands run without asking', async () => 
   await close();
 });
 
+test('"Allow every ... in this thread" asks once for a kind of command, in that thread only', async () => {
+  const { beckon, slack, done, close } = await setup();
+  const asks = () => slack.posts().filter((p) => p.text?.startsWith('Approval needed'));
+  const first = mention('RUN:pnpm exec playwright test tests/a.spec.ts');
+  await beckon.handleEvent(first);
+  await waitFor(() => approvalId(slack, 'beckon_allow_kind'));
+  const offer = asks()[0].blocks[1].elements.find((e) => e.action_id === 'beckon_allow_kind');
+  assert.equal(offer.text.text, 'Allow every "playwright test" in this thread');
+  await beckon.handleInteractive(click('beckon_allow_kind', offer.value));
+  await done();
+  const key = Object.keys(beckon.state.threads)[0];
+  assert.equal(beckon.state.threads[key].allowedKinds.length, 1);
+  const step = slack.posts().at(-1).blocks[0].tasks.find((x) => x.title.startsWith('Approval:'));
+  assert.match(step.output.elements[0].elements[0].text, /allowed in Slack, with every "playwright test" in this thread/);
+
+  // The same kind again, with other arguments: it runs, and the card says why nobody was asked.
+  await beckon.handleEvent(msg({ text: 'RUN:npx playwright test tests/b.spec.ts --headed', thread_ts: first.ts }));
+  await done();
+  assert.ok(slack.texts().includes('ran npx playwright test tests/b.spec.ts --headed'));
+  assert.equal(asks().length, 1);
+  const again = slack.posts().at(-1).blocks[0].tasks.find((x) => x.title.startsWith('Approval:'));
+  assert.match(again.output.elements[0].elements[0].text, /allowed for this thread earlier/);
+
+  // Another kind in the same thread still asks, also next to the allowed one.
+  await beckon.handleEvent(msg({ text: 'RUN:npx playwright test && npx vercel --prod', thread_ts: first.ts }));
+  await waitFor(() => asks().length === 2);
+  assert.match(asks()[1].blocks[0].text.text, /deploy or change production/);
+  const deny = (ask) => click('beckon_deny', ask.blocks[1].elements.find((e) => e.action_id === 'beckon_deny').value);
+  await beckon.handleInteractive(deny(asks()[1]));
+  await done();
+
+  // Another thread starts from nothing.
+  await beckon.handleEvent(mention('RUN:npx playwright test'));
+  await waitFor(() => asks().length === 3);
+  await beckon.handleInteractive(deny(asks()[2]));
+  await done();
+  await close();
+});
+
+test('a connector\'s own "are you sure?" is answered from Slack instead of holding the run', async () => {
+  const { beckon, slack, done, close } = await setup();
+  const asks = () => slack.posts().filter((p) => p.text?.startsWith('Approval needed'));
+  const press = (action, ask) => click(action, ask.blocks[1].elements.find((e) => e.action_id === action).value);
+  const step = (title) => slack.posts().at(-1).blocks[0].tasks.find((x) => x.title.startsWith(title)).output.elements[0].elements[0].text;
+
+  // The person allows the call in Slack; the connector then asks to confirm that same call.
+  await beckon.handleEvent(mention('CONFIRM'));
+  await waitFor(() => asks().length === 1);
+  assert.match(asks()[0].text, /a connector action that changes something/);
+  await beckon.handleInteractive(press('beckon_allow', asks()[0]));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: accept (hook)');
+  assert.equal(asks().length, 1, 'one question for one call');
+  assert.match(step('Confirmation: claude.ai Supabase'), /confirmed, as allowed in Slack: This statement deletes rows/);
+
+  // No Allow before it: the connector's question goes to Slack, and the answer back.
+  await beckon.handleEvent(mention('CONFIRMONLY'));
+  await waitFor(() => asks().length === 2);
+  assert.match(asks()[1].text, /claude\.ai Supabase asks to confirm/);
+  assert.match(asks()[1].blocks[0].text.text, /This statement deletes rows\. Run it\?/);
+  await beckon.handleInteractive(press('beckon_deny', asks()[1]));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: decline (hook)');
+
+  await beckon.handleEvent(mention('CONFIRMONLY'));
+  await waitFor(() => asks().length === 3);
+  await beckon.handleInteractive(press('beckon_allow', asks()[2]));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: accept (hook)');
+
+  // A form to fill in: nobody here can, so it is declined at once and the card says so.
+  await beckon.handleEvent(mention('CONFIRMFORM'));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: decline (hook)');
+  assert.equal(asks().length, 3);
+  assert.match(step('Confirmation:'), /asked for more than yes or no, so declined/);
+  await close();
+});
+
+test('a step that stays open far longer than a step takes is named in the thread, once', async () => {
+  let clock = Date.now();
+  const { beckon, slack, done, close } = await setup({ beckonOptions: { now: () => clock } });
+  const notices = () => slack.posts().filter((p) => /has been in one step for/.test(p.text ?? ''));
+  const key = () => Object.keys(beckon.state.threads).at(-1);
+
+  await beckon.handleEvent(mention('STUCK'));
+  await waitFor(() => beckon.running.get(key())?.steps?.has('k1'));
+  // A member's step too, with what the member last said; the Agent call that holds a member
+  // open is not a step of its own.
+  const run = beckon.running.get(key());
+  run.subs = new Map([['a1', { agent: { name: 'dev' }, text: 'Logout returned 401. I will remove that session row.' }]]);
+  beckon.trackSteps(run, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a1', name: 'Agent', input: {} }] } });
+  beckon.trackSteps(run, { type: 'assistant', parent_tool_use_id: 'a1', message: { content: [{ type: 'tool_use', id: 'm1', name: 'Bash', input: { command: 'sleep 999' } }] } });
+  clock += 14 * 60_000;
+  await beckon.checkSteps();
+  assert.equal(notices().length, 0, 'not yet');
+  clock += 2 * 60_000;
+  await beckon.checkSteps();
+  await beckon.checkSteps();
+  assert.equal(notices().length, 2, 'said once for each step');
+  assert.match(notices()[0].blocks[0].text.text, /<@U1> \*The run\* has been in one step for 16m 00s/);
+  assert.match(notices()[0].blocks[0].text.text, /mcp__claude_ai_Supabase__execute_sql \{"query":"delete from sessions where id = 1"\}/);
+  assert.match(notices()[1].blocks[0].text.text, /\*dev\* has been in one step for 16m 00s[\s\S]*```sleep 999```\nBefore it, dev said: _Logout returned 401\. I will remove that session row\._/);
+  await done();
+  assert.equal(slack.find('chat.update', (u) => /That step came back after 16m/.test(u.text)).length, 1, 'and taken back when the step ends');
+
+  // Waiting for a button is not a stuck step, and the wait does not count afterwards.
+  await beckon.handleEvent(mention('CONFIRM'));
+  await waitFor(() => beckon.approvals.size === 1);
+  clock += 40 * 60_000;
+  await beckon.checkSteps();
+  assert.equal(notices().length, 2);
+  const ask =slack.posts().filter((p) => p.text?.startsWith('Approval needed')).at(-1);
+  await beckon.handleInteractive(click('beckon_allow', ask.blocks[1].elements.find((e) => e.action_id === 'beckon_allow').value));
+  await beckon.checkSteps();
+  await done();
+  assert.equal(notices().length, 2);
+
+  // longStepMinutes: 0 turns it off.
+  const off = await setup({ config: { longStepMinutes: 0 }, beckonOptions: { now: () => clock } });
+  await off.beckon.handleEvent(mention('STUCK'));
+  await waitFor(() => off.beckon.running.size === 1 && [...off.beckon.running.values()][0].steps?.has('k1'));
+  clock += 60 * 60_000;
+  await off.beckon.checkSteps();
+  assert.equal(off.slack.posts().filter((p) => /has been in one step for/.test(p.text ?? '')).length, 0);
+  await off.done();
+  await off.close();
+  await close();
+});
+
 test('looking into a folder outside the project waits for the button, once per folder and thread', async () => {
   const { beckon, slack, done, close, home } = await setup();
   const neighbour = tempDir('beckon-other-');

@@ -19,6 +19,15 @@ test('an unreachable daemon lets the run finish instead of blocking Stop', async
   assert.equal(await runHook('stop', '{}', env), '');
 });
 
+test("a connector's question always gets an answer, and yes only from the daemon", async () => {
+  assert.deepEqual(JSON.parse(hookOutput('elicit', { decision: 'allow' })).hookSpecificOutput, { hookEventName: 'Elicitation', action: 'accept', content: {} });
+  assert.deepEqual(JSON.parse(hookOutput('elicit', { decision: 'deny' })).hookSpecificOutput, { hookEventName: 'Elicitation', action: 'decline' });
+  assert.equal(JSON.parse(hookOutput('elicit', { decision: 'none' })).hookSpecificOutput.action, 'decline');
+  const env = { BECKON_HOOK_URL: 'http://127.0.0.1:9/', BECKON_HOOK_TOKEN: 't', BECKON_THREAD: 'C1:1.2' };
+  assert.equal(JSON.parse(await runHook('elicit', '{"mcp_server_name":"x"}', env)).hookSpecificOutput.action, 'decline', 'daemon gone');
+  assert.equal(JSON.parse(await runHook('elicit', 'not json', env)).hookSpecificOutput.action, 'decline');
+});
+
 test('waits for slow answers instead of timing out', async () => {
   const server = await startHookServer(() => new Promise((r) => setTimeout(() => r({ decision: 'allow' }), 1500)));
   const env = { BECKON_HOOK_URL: server.url, BECKON_HOOK_TOKEN: server.token, BECKON_THREAD: 'C1:1.2' };

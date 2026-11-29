@@ -225,6 +225,8 @@ export function validateConfig(raw) {
     schedules,
     watches,
     approvalTimeoutMinutes: num('approvalTimeoutMinutes', 60, 1, 1440),
+    // A tool call still open after this long is named in the thread, once; 0 never says so.
+    longStepMinutes: num('longStepMinutes', 15, 0, 1440),
     maxParallel: num('maxParallel', 3, 1, 20),
     // Agents handing a thread to each other: at most this many in a row without a person's message.
     maxHandoffs: num('maxHandoffs', 3, 0, 30),

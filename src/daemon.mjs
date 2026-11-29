@@ -21,6 +21,13 @@ const TICK_MS = 15_000;
 const GC_MS = 6 * 60 * 60 * 1000;
 const ACCOUNT_MS = 30 * 60_000;
 const STOP_WORDS = /^(stop|cancel|abort)[.!]*$/i;
+// How long after an Allow in Slack a connector's own "are you sure?" counts as the same call.
+const ELICIT_AFTER_ALLOW_MS = 60_000;
+// The connector of an MCP tool, as Claude Code spells it in tool names (mcp__<server>__<tool>):
+// "claude.ai Supabase" is "claude_ai_Supabase" there.
+// Tool calls that stay open for as long as the work they hand out takes.
+const LONG_BY_NATURE = /^(Agent|Task|Skill|Workflow)$/;
+const connectorOf = (tool) => /^mcp__(.+?)__/.exec(String(tool))?.[1].replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() ?? null;
 const PROJECT_PREFIX = /^([a-z0-9][a-z0-9._-]*):\s*/i;
 const AGENT_TAG = /^@([a-z0-9][a-z0-9_-]*)\b[:,]?\s*/i;
 // Team members' work kept per thread for beckon desktop: the last tasks, and each report's size.
@@ -183,6 +190,7 @@ export class Beckon {
     this.loadSchedules();
     if (background) {
       this.timers.push(setInterval(() => this.tick().catch((e) => this.log(`Schedule check failed: ${e.message}`)), TICK_MS));
+      this.timers.push(setInterval(() => this.checkSteps().catch((e) => this.log(`Long step check failed: ${e.message}`)), TICK_MS));
       this.timers.push(setInterval(() => this.gc().catch((e) => this.log(`Cleanup failed: ${e.message}`)), GC_MS));
       this.gc().catch((e) => this.log(`Cleanup failed: ${e.message}`));
       this.timers.push(setInterval(() => this.checkAccount(), ACCOUNT_MS));
@@ -1056,12 +1064,65 @@ export class Beckon {
         if (e.type === 'system' && e.subtype === 'background_tasks_changed') run.background = e.tasks?.length ?? 0;
         if (e.type === 'system' && e.subtype === 'init') this.noteConnections(t.project, e.mcp_servers);
         if (run.progress.push(e)) this.refresh(key);
+        this.trackSteps(run, e);
         this.trackSubagent(key, run, project, e).catch((err) => this.log(`Subagent message in ${key} failed: ${err.message}`));
       },
     });
     if (res.sessionId) t.started = true;
     this.state.save();
     return res;
+  }
+
+  // The tool calls of a run that have started and not come back yet (run.steps), the lead's and
+  // each member's, for checkSteps.
+  trackSteps(run, e) {
+    const content = Array.isArray(e.message?.content) ? e.message.content : [];
+    run.steps ??= new Map();
+    if (e.type === 'assistant') {
+      for (const c of content) {
+        if (c.type !== 'tool_use' || !c.id) continue;
+        run.steps.set(c.id, { tool: String(c.name), text: inputText(c.name, c.input), parent: e.parent_tool_use_id ?? null, at: this.now(), notice: null });
+      }
+    } else if (e.type === 'user') {
+      for (const c of content) {
+        if (c.type !== 'tool_result') continue;
+        const step = run.steps.get(c.tool_use_id);
+        run.steps.delete(c.tool_use_id);
+        // A member that is back takes its open steps with it.
+        for (const [id, s] of run.steps) if (s.parent === c.tool_use_id) run.steps.delete(id);
+        if (step?.notice?.ts) {
+          const after = `:white_check_mark: That step came back after ${duration(this.now() - step.at)}.`;
+          this.slack.call('chat.update', { channel: step.notice.channel, ts: step.notice.ts, text: after, blocks: [section(after)] }).catch(() => {});
+        }
+      }
+    }
+  }
+
+  // A tool call takes seconds, or minutes for a build. One that has been open far longer has
+  // most likely stopped answering (a connector waiting for something, a command waiting for
+  // input), and nothing ends it: the card would say "Working" for as long as nobody looks. So
+  // the thread is told once, with whose step it is and what it is, and the person decides. Time
+  // spent waiting for a button in Slack does not count.
+  async checkSteps() {
+    const limit = (this.config.longStepMinutes ?? 0) * 60_000;
+    if (!limit) return;
+    for (const [key, run] of this.running) {
+      if (run.status !== 'working') continue;
+      const t = this.state.threads[key];
+      for (const step of run.steps?.values() ?? []) {
+        if (step.notice || LONG_BY_NATURE.test(step.tool)) continue;
+        const open = this.now() - Math.max(step.at, run.waitEndedAt ?? 0);
+        if (open < limit) continue;
+        const sub = step.parent ? run.subs?.get(step.parent) : null;
+        const who = sub?.agent?.name ?? t.agent ?? 'The run';
+        const mentions = this.config.users.map((u) => `<@${u}>`).join(' ');
+        const said = sub?.text ? `\nBefore it, ${who} said: _${escapeMrkdwn(oneLine(sub.text, 300))}_` : '';
+        const body = `:hourglass_flowing_sand: ${mentions} *${escapeMrkdwn(who)}* has been in one step for ${duration(open)}, longer than a step takes:\n\`\`\`${escapeMrkdwn(oneLine(`${step.tool === 'Bash' ? '' : `${step.tool} `}${step.text}`, 600))}\`\`\`${said}\nIt may have stopped answering. *Stop* on the card ends the run; leave it if this step is meant to take this long.`;
+        step.notice = {};
+        const posted = await this.post(t.channel, t.threadTs, `${who} has been in one step for ${duration(open)}`, [section(body)]);
+        step.notice = { channel: posted.channel ?? t.channel, ts: posted.ts };
+      }
+    }
   }
 
   // The connectors and MCP servers a run started with (from Claude Code's init event), for
@@ -1391,6 +1452,7 @@ export class Beckon {
     const run = this.running.get(key);
     if (kind === 'stop') return this.onStop(key, t, run);
     if (!t || !run) return { decision: 'deny', message: 'This beckon thread is not running.' };
+    if (kind === 'elicit') return this.onElicit(key, t, run, payload);
     // The first tool use: note what already runs, so what the run starts can be told apart.
     if (kind === 'pre' && !run.base) run.base = this.scanRun(key, t).catch((e) => { this.log(`Could not look at what runs: ${e.message}`); return null; });
     if (run.base) await run.base;
@@ -1398,10 +1460,13 @@ export class Beckon {
     const tool = payload?.tool_name ?? 'unknown tool';
     const input = payload?.tool_input ?? {};
     if (kind === 'pre') {
-      const rule = matchRule(tool, input, project?.alwaysAsk ?? [], project?.autoAllow ?? [], project?.sqlReadFunctions ?? []);
-      if (rule) return this.ask(key, t, run, tool, input, rule.label, false);
+      const rule = matchRule(tool, input, project?.alwaysAsk ?? [], project?.autoAllow ?? [], project?.sqlReadFunctions ?? [], t.allowedKinds ?? []);
+      if (rule && !rule.covered) return this.allowedCall(run, tool, await this.ask(key, t, run, tool, input, rule.label, false, rule));
+      // A kind of command the person allowed for the rest of this thread runs as if they had
+      // pressed Allow again, and the card says so.
+      if (rule) run.progress.addTask(`approval-${randomUUID()}`, `Approval: ${rule.label}`, 'complete', 'allowed for this thread earlier');
       const area = project && !t.allowAll ? outsideArea(tool, input, this.scopeOf(t, project)) : null;
-      if (!area) return { decision: 'none' };
+      if (!area) return rule ? { decision: 'allow', message: 'Allowed in Slack for the rest of this thread.' } : { decision: 'none' };
       const shown = area.startsWith(homedir() + '/') ? `~${area.slice(homedir().length)}` : area;
       const res = await this.ask(key, t, run, tool, input, `reaches outside the ${project.name} project (${shown})`, false);
       if (res.decision === 'allow') {
@@ -1414,9 +1479,45 @@ export class Beckon {
     if (kind === 'attach') return this.onAttach(t, payload);
     if (kind === 'permission') {
       if (t.allowAll) return { decision: 'allow' };
-      return this.ask(key, t, run, tool, input, 'needs your permission', true);
+      return this.allowedCall(run, tool, await this.ask(key, t, run, tool, input, 'needs your permission', true));
     }
     return { decision: 'deny', message: `Unknown hook kind ${kind}` };
+  }
+
+  // The person just allowed a connector call in Slack: remember it for a minute, in case the
+  // connector asks to confirm that same call (see onElicit).
+  allowedCall(run, tool, res) {
+    const server = res.decision === 'allow' ? connectorOf(tool) : null;
+    if (server) (run.allowedCalls ??= []).push({ server, at: this.now() });
+    return res;
+  }
+
+  // A connector asks the person something in the middle of a tool call (an MCP elicitation),
+  // such as Supabase before a statement that deletes rows. A run has no dialog to show it in,
+  // and Claude Code keeps the tool call open until it is answered, so the answer comes from
+  // here. A plain yes or no: yes when the person allowed that call in Slack a moment ago (they
+  // read the same statement there), the question in Slack otherwise. A form to fill in or a
+  // page to open is declined, because nobody here can do either.
+  async onElicit(key, t, run, payload) {
+    const server = String(payload?.mcp_server_name || 'a connector');
+    const message = oneLine(String(payload?.message ?? ''), 600) || 'Confirm this action?';
+    const title = `Confirmation: ${server}`;
+    const plain = (payload?.mode ?? 'form') === 'form' && !Object.keys(payload?.requested_schema?.properties ?? {}).length;
+    if (!plain) {
+      run.progress.addTask(`confirm-${randomUUID()}`, title, 'error', `asked for more than yes or no, so declined: ${message}`);
+      this.refresh(key);
+      return { decision: 'deny' };
+    }
+    const calls = run.allowedCalls ?? [];
+    const i = calls.findIndex((c) => c.server === connectorOf(`mcp__${server}__`) && this.now() - c.at < ELICIT_AFTER_ALLOW_MS);
+    if (i >= 0) {
+      calls.splice(i, 1);
+      run.progress.addTask(`confirm-${randomUUID()}`, title, 'complete', `confirmed, as allowed in Slack: ${message}`);
+      this.refresh(key);
+      return { decision: 'allow' };
+    }
+    // `command` so the question shows the connector's own words rather than JSON.
+    return this.ask(key, t, run, server, { command: message }, `${server} asks to confirm`, false);
   }
 
   // Claude is about to end its turn. Tabs it opened in the browser and left open send it back to
@@ -1568,12 +1669,18 @@ export class Beckon {
       await this.slack.call('chat.update', { channel: m.channel, ts: m.ts, text: `${request.label}: ${result.status}`, blocks: [section(done)] }).catch(() => {});
     }
     run.progress.setTask(stepId, ['filled', 'delivered'].includes(result.status) ? 'complete' : 'error', outcome.replace(/^:[a-z_]+: /, ''));
-    if (run.status === 'waiting' && ![...this.approvals.values()].some((x) => x.key === key)) run.status = 'working';
+    if (run.status === 'waiting' && ![...this.approvals.values()].some((x) => x.key === key)) {
+      run.status = 'working';
+      run.waitEndedAt = this.now();
+    }
     this.refresh(key);
     return result;
   }
 
-  async ask(key, t, run, tool, input, label, offerAllowAll) {
+  // `rule`: the always-ask rule behind the question. When it names a kind of command, one more
+  // button allows that kind for the rest of the thread, so a test or a build that is run again
+  // and again is asked about once.
+  async ask(key, t, run, tool, input, label, offerAllowAll, rule = null) {
     const id = randomUUID();
     const text = inputText(tool, input);
     const shown = text.length > 2400 ? text.slice(0, 2400) + '\n…' : text;
@@ -1582,6 +1689,8 @@ export class Beckon {
     const body = `:raised_hand: ${mentions} approval needed: ${escapeMrkdwn(label)}\n${what}`;
     const buttons = [button('Allow', 'beckon_allow', id, 'primary')];
     if (offerAllowAll) buttons.push(button('Allow everything in this thread', 'beckon_allow_all', id));
+    const phrase = rule?.kind ? (rule.phrase.length > 40 ? `${rule.phrase.slice(0, 39)}…` : rule.phrase) : null;
+    if (phrase) buttons.push(button(`Allow every "${phrase}" in this thread`, 'beckon_allow_kind', id));
     buttons.push(button('Deny', 'beckon_deny', id, 'danger'));
 
     const posted = await this.post(t.channel, t.threadTs, `Approval needed: ${label}`, [section(body), { type: 'actions', elements: buttons }]);
@@ -1593,11 +1702,11 @@ export class Beckon {
       const minutes = this.config.approvalTimeoutMinutes;
       const timer = setTimeout(() => this.settleApproval(id, 'deny', null, { timedOut: true }), minutes * 60_000);
       timer.unref?.();
-      this.approvals.set(id, { resolve, key, channel: t.channel, ts: posted.ts, body, timer, label, step });
+      this.approvals.set(id, { resolve, key, channel: t.channel, ts: posted.ts, body, timer, label, step, kind: rule?.kind ?? null, phrase });
     });
   }
 
-  async settleApproval(id, decision, user, { allowAll = false, timedOut = false, reason = null } = {}) {
+  async settleApproval(id, decision, user, { allowAll = false, allowKind = false, timedOut = false, reason = null } = {}) {
     const a = this.approvals.get(id);
     if (!a) return false;
     this.approvals.delete(id);
@@ -1607,15 +1716,22 @@ export class Beckon {
       t.allowAll = true;
       this.state.save();
     }
+    const kind = allowKind && decision === 'allow' && t ? a.kind : null;
+    if (kind && !(t.allowedKinds ??= []).includes(kind)) {
+      t.allowedKinds.push(kind);
+      this.state.save();
+    }
+    const more = allowAll ? ', with everything else in this thread' : kind ? `, with every "${a.phrase}" in this thread` : '';
     const run = this.running.get(a.key);
     if (run && run.status === 'waiting' && ![...this.approvals.values()].some((x) => x.key === a.key)) {
       run.status = 'working';
+      run.waitEndedAt = this.now();
       this.refresh(a.key);
     }
     let note;
     if (timedOut) note = `no answer in ${this.config.approvalTimeoutMinutes} minutes, so denied`;
     else if (reason) note = `denied: ${reason}`;
-    else if (decision === 'allow') note = `allowed in Slack${allowAll ? ', with everything else in this thread' : ''}`;
+    else if (decision === 'allow') note = `allowed in Slack${more}`;
     else note = 'denied in Slack';
     if (a.step) {
       a.step.status = decision === 'allow' ? 'complete' : 'error';
@@ -1627,7 +1743,7 @@ export class Beckon {
       .catch((e) => this.log(`Could not remove the approval message: ${e.message}`));
 
     if (decision === 'allow') {
-      a.resolve({ decision: 'allow', message: `Approved in Slack by ${user}.` });
+      a.resolve({ decision: 'allow', message: `Approved in Slack by ${user}${kind ? `, with every "${a.phrase}" for the rest of this thread` : ''}.` });
     } else {
       const why = timedOut ? 'Nobody answered the approval request in Slack in time.' : reason ?? 'The user denied this in Slack.';
       a.resolve({ decision: 'deny', message: `${why} Do not reach the same result another way; say what you needed and stop.` });
@@ -1656,8 +1772,9 @@ export class Beckon {
         return this.stop(action.value, user);
       case 'beckon_allow':
       case 'beckon_allow_all':
+      case 'beckon_allow_kind':
       case 'beckon_deny': {
-        const settled = await this.settleApproval(action.value, action.action_id === 'beckon_deny' ? 'deny' : 'allow', user, { allowAll: action.action_id === 'beckon_allow_all' });
+        const settled = await this.settleApproval(action.value, action.action_id === 'beckon_deny' ? 'deny' : 'allow', user, { allowAll: action.action_id === 'beckon_allow_all', allowKind: action.action_id === 'beckon_allow_kind' });
         // A button from a run that no longer exists (beckon restarted or stopped while it waited):
         // say so instead of doing nothing.
         if (!settled && payload.channel?.id && payload.message?.ts) {

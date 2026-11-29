@@ -71,18 +71,21 @@ export const DEFAULT_RULES = [
   },
   {
     id: 'infra',
+    each: true,
     label: 'change cloud infrastructure',
     tool: '^Bash$',
     match: String.raw`${cmd('terraform|tofu')}\s+(apply|destroy|import|state\s+(rm|mv))\b|${cmd('kubectl')}${ARGS}\b(apply|delete|replace|scale|rollout|patch|edit|drain|cordon|create)\b|${cmd('helm')}\s+(install|upgrade|uninstall|rollback)\b|${cmd('aws')}\s+\S+\s+(delete|terminate|put|update|create|rm|sync)\S*|${cmd('gcloud')}${ARGS}\b(deploy|delete|update|create)\b|${cmd('az')}${ARGS}\b(delete|create|update|deploy)\b`,
   },
   {
     id: 'database',
+    each: true,
     label: 'connect to a database directly',
     tool: '^Bash$',
     match: String.raw`(^|[\s;&|(])(psql|mysql|mariadb|mongosh?|redis-cli|sqlcmd|clickhouse-client)\b`,
   },
   {
     id: 'root-delete',
+    each: true,
     label: 'run as root or delete outside the worktree',
     tool: '^Bash$',
     // Temporary folders (/tmp, /private/tmp, /var/folders) do not count: agents clean up there.
@@ -188,9 +191,11 @@ function compile(rules) {
   return rules.map((r) => ({
     id: r.id ?? null,
     reads: !!r.reads,
+    each: !!r.each,
     label: r.label,
     tool: new RegExp(r.tool, 'i'),
     match: r.match ? new RegExp(r.match, 'i') : null,
+    all: r.match ? new RegExp(r.match, 'gi') : null,
   }));
 }
 
@@ -278,11 +283,33 @@ export function commandOnly(command) {
   return [out, ...code].join('\n');
 }
 
+// Commands that only search: what they are given is a pattern and file names, and they run none
+// of it. `grep -n "test:api" package.json` names a script; it does not run it.
+const SEARCH = /^\s*(?:\w+=\S*\s+)*(?:grep|egrep|fgrep|rg)\b/;
+const SEARCH_RUNS = /\$\(|`|<\(|\s--pre\b/;
+
+/** A command (after commandOnly) without the parts that only search, so a rule does not ask
+ *  because its words are being looked for. Nothing is dropped when the command runs text as
+ *  commands (sh -c, eval, xargs), and a search with $(...) or backticks in it stays. */
+export function withoutSearches(text) {
+  if (RUNS_QUOTED.test(text)) return text;
+  return text.split(/(&&|\|\||[;&|\n])/).map((part) => (SEARCH.test(part) && !SEARCH_RUNS.test(part) ? '' : part)).join('');
+}
+
+// What a rule matched, as the person would call it: "shorebird patch", "playwright test".
+const LEAD_IN = new RegExp(String.raw`^(?:[;&|(\n\s]|\$\()*(?:\w+=\S*\s+)*(?:${RUNNER})*(?:\w+=\S*\s+)*`);
+const phraseOf = (matched) => matched.replace(LEAD_IN, '').replace(/\s+/g, ' ').trim();
+
 /** The first rule that asks for this tool call, if any. `autoAllow`: ids of rules above that a
  *  project lets run without asking (such as "merge"). `readFunctions`: SQL functions the project
- *  vouches only read, so a SELECT that calls them is a read. */
-export function matchRule(toolName, input, extraRules = [], autoAllow = [], readFunctions = []) {
-  const text = toolName === 'Bash' ? commandOnly(inputText(toolName, input)) : inputText(toolName, input);
+ *  vouches only read, so a SELECT that calls them is a read. `allowedKinds`: kinds of command the
+ *  person allowed for the rest of the thread; a call that only matches those comes back as
+ *  { covered: true } and is not asked about again. The result's `kind` (with `phrase` to show) is
+ *  what one more Allow could cover, or null when every use has to be asked. */
+export function matchRule(toolName, input, extraRules = [], autoAllow = [], readFunctions = [], allowedKinds = []) {
+  const bash = toolName === 'Bash';
+  const text = bash ? withoutSearches(commandOnly(inputText(toolName, input))) : inputText(toolName, input);
+  let covered = null;
   // Reading through a connector never asks, also under a project rule such as "every Supabase
   // tool", unless that rule sets "reads": true (for data that must not even be read unasked).
   const reads = connectorReads(toolName, input, readFunctions);
@@ -291,9 +318,21 @@ export function matchRule(toolName, input, extraRules = [], autoAllow = [], read
     if (!rule.tool.test(toolName)) continue;
     if (rule.match && !rule.match.test(text)) continue;
     if (reads && !rule.reads) continue;
-    return { label: rule.label };
+    // A kind of command: the rule and what it matched ("release" + "shorebird patch"). Only for
+    // commands, and not for rules where one use says nothing about the next (rm -rf, psql).
+    const kinds = bash && rule.all && !rule.each
+      ? [...new Set([...text.matchAll(rule.all)].map((m) => phraseOf(m[0])).filter(Boolean))].map((phrase) => ({ phrase, key: `${rule.id ?? rule.match.source}::${phrase}` }))
+      : [];
+    const open = kinds.filter((k) => !allowedKinds.includes(k.key));
+    if (kinds.length && !open.length) {
+      covered ??= { label: rule.label, covered: true };
+      continue;
+    }
+    // Two new kinds in one command (a patch and a release) are approved for this command only.
+    const kind = open.length === 1 ? open[0] : null;
+    return { label: rule.label, kind: kind?.key ?? null, phrase: kind?.phrase ?? null };
   }
-  return null;
+  return covered;
 }
 
 // ---- project scope ----
