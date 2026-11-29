@@ -21,6 +21,11 @@ const TICK_MS = 15_000;
 const GC_MS = 6 * 60 * 60 * 1000;
 const ACCOUNT_MS = 30 * 60_000;
 const STOP_WORDS = /^(stop|cancel|abort)[.!]*$/i;
+// How long after an Allow in Slack a connector's own "are you sure?" counts as the same call.
+const ELICIT_AFTER_ALLOW_MS = 60_000;
+// The connector of an MCP tool, as Claude Code spells it in tool names (mcp__<server>__<tool>):
+// "claude.ai Supabase" is "claude_ai_Supabase" there.
+const connectorOf = (tool) => /^mcp__(.+?)__/.exec(String(tool))?.[1].replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() ?? null;
 const PROJECT_PREFIX = /^([a-z0-9][a-z0-9._-]*):\s*/i;
 const AGENT_TAG = /^@([a-z0-9][a-z0-9_-]*)\b[:,]?\s*/i;
 // Team members' work kept per thread for beckon desktop: the last tasks, and each report's size.
@@ -1391,6 +1396,7 @@ export class Beckon {
     const run = this.running.get(key);
     if (kind === 'stop') return this.onStop(key, t, run);
     if (!t || !run) return { decision: 'deny', message: 'This beckon thread is not running.' };
+    if (kind === 'elicit') return this.onElicit(key, t, run, payload);
     // The first tool use: note what already runs, so what the run starts can be told apart.
     if (kind === 'pre' && !run.base) run.base = this.scanRun(key, t).catch((e) => { this.log(`Could not look at what runs: ${e.message}`); return null; });
     if (run.base) await run.base;
@@ -1399,7 +1405,7 @@ export class Beckon {
     const input = payload?.tool_input ?? {};
     if (kind === 'pre') {
       const rule = matchRule(tool, input, project?.alwaysAsk ?? [], project?.autoAllow ?? [], project?.sqlReadFunctions ?? [], t.allowedKinds ?? []);
-      if (rule && !rule.covered) return this.ask(key, t, run, tool, input, rule.label, false, rule);
+      if (rule && !rule.covered) return this.allowedCall(run, tool, await this.ask(key, t, run, tool, input, rule.label, false, rule));
       // A kind of command the person allowed for the rest of this thread runs as if they had
       // pressed Allow again, and the card says so.
       if (rule) run.progress.addTask(`approval-${randomUUID()}`, `Approval: ${rule.label}`, 'complete', 'allowed for this thread earlier');
@@ -1417,9 +1423,45 @@ export class Beckon {
     if (kind === 'attach') return this.onAttach(t, payload);
     if (kind === 'permission') {
       if (t.allowAll) return { decision: 'allow' };
-      return this.ask(key, t, run, tool, input, 'needs your permission', true);
+      return this.allowedCall(run, tool, await this.ask(key, t, run, tool, input, 'needs your permission', true));
     }
     return { decision: 'deny', message: `Unknown hook kind ${kind}` };
+  }
+
+  // The person just allowed a connector call in Slack: remember it for a minute, in case the
+  // connector asks to confirm that same call (see onElicit).
+  allowedCall(run, tool, res) {
+    const server = res.decision === 'allow' ? connectorOf(tool) : null;
+    if (server) (run.allowedCalls ??= []).push({ server, at: this.now() });
+    return res;
+  }
+
+  // A connector asks the person something in the middle of a tool call (an MCP elicitation),
+  // such as Supabase before a statement that deletes rows. A run has no dialog to show it in,
+  // and Claude Code keeps the tool call open until it is answered, so the answer comes from
+  // here. A plain yes or no: yes when the person allowed that call in Slack a moment ago (they
+  // read the same statement there), the question in Slack otherwise. A form to fill in or a
+  // page to open is declined, because nobody here can do either.
+  async onElicit(key, t, run, payload) {
+    const server = String(payload?.mcp_server_name || 'a connector');
+    const message = oneLine(String(payload?.message ?? ''), 600) || 'Confirm this action?';
+    const title = `Confirmation: ${server}`;
+    const plain = (payload?.mode ?? 'form') === 'form' && !Object.keys(payload?.requested_schema?.properties ?? {}).length;
+    if (!plain) {
+      run.progress.addTask(`confirm-${randomUUID()}`, title, 'error', `asked for more than yes or no, so declined: ${message}`);
+      this.refresh(key);
+      return { decision: 'deny' };
+    }
+    const calls = run.allowedCalls ?? [];
+    const i = calls.findIndex((c) => c.server === connectorOf(`mcp__${server}__`) && this.now() - c.at < ELICIT_AFTER_ALLOW_MS);
+    if (i >= 0) {
+      calls.splice(i, 1);
+      run.progress.addTask(`confirm-${randomUUID()}`, title, 'complete', `confirmed, as allowed in Slack: ${message}`);
+      this.refresh(key);
+      return { decision: 'allow' };
+    }
+    // `command` so the question shows the connector's own words rather than JSON.
+    return this.ask(key, t, run, server, { command: message }, `${server} asks to confirm`, false);
   }
 
   // Claude is about to end its turn. Tabs it opened in the browser and left open send it back to

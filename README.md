@@ -216,6 +216,8 @@ Three kinds of requests come to Slack:
 
 3. **Looking outside the project.** An agent works on its own project only, and is told so. A file tool or command that names a path in a neighbouring folder (another repository next to the project, say `~/Projects/other` beside `~/Projects/pickcourt`) or in beckon's own data (`~/.beckon`: settings, tokens, other threads' worktrees) waits for Allow. One Allow covers that folder for the rest of the thread, and **Allow everything in this thread** covers these too. This catches paths written out in full; it is a guard against wandering off, not a sandbox.
 
+Some connectors ask "are you sure?" themselves in the middle of a call, as Supabase does before SQL that deletes rows. A run has no window to show that in, so beckon answers it: yes when you allowed that call in Slack within the last minute (you read the same statement there), and otherwise the connector's question comes to the thread with Allow and Deny. A connector that asks for more than yes or no (a form to fill in, a page to open) is told no, and the card says so.
+
 When a request is denied, Claude is told not to reach the same result another way. A request nobody answers within `approvalTimeoutMinutes` is denied.
 
 ## Screen control (optional)

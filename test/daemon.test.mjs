@@ -256,6 +256,46 @@ test('"Allow every ... in this thread" asks once for a kind of command, in that 
   await close();
 });
 
+test('a connector\'s own "are you sure?" is answered from Slack instead of holding the run', async () => {
+  const { beckon, slack, done, close } = await setup();
+  const asks = () => slack.posts().filter((p) => p.text?.startsWith('Approval needed'));
+  const press = (action, ask) => click(action, ask.blocks[1].elements.find((e) => e.action_id === action).value);
+  const step = (title) => slack.posts().at(-1).blocks[0].tasks.find((x) => x.title.startsWith(title)).output.elements[0].elements[0].text;
+
+  // The person allows the call in Slack; the connector then asks to confirm that same call.
+  await beckon.handleEvent(mention('CONFIRM'));
+  await waitFor(() => asks().length === 1);
+  assert.match(asks()[0].text, /a connector action that changes something/);
+  await beckon.handleInteractive(press('beckon_allow', asks()[0]));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: accept (hook)');
+  assert.equal(asks().length, 1, 'one question for one call');
+  assert.match(step('Confirmation: claude.ai Supabase'), /confirmed, as allowed in Slack: This statement deletes rows/);
+
+  // No Allow before it: the connector's question goes to Slack, and the answer back.
+  await beckon.handleEvent(mention('CONFIRMONLY'));
+  await waitFor(() => asks().length === 2);
+  assert.match(asks()[1].text, /claude\.ai Supabase asks to confirm/);
+  assert.match(asks()[1].blocks[0].text.text, /This statement deletes rows\. Run it\?/);
+  await beckon.handleInteractive(press('beckon_deny', asks()[1]));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: decline (hook)');
+
+  await beckon.handleEvent(mention('CONFIRMONLY'));
+  await waitFor(() => asks().length === 3);
+  await beckon.handleInteractive(press('beckon_allow', asks()[2]));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: accept (hook)');
+
+  // A form to fill in: nobody here can, so it is declined at once and the card says so.
+  await beckon.handleEvent(mention('CONFIRMFORM'));
+  await done();
+  assert.equal(slack.posts().at(-1).text, 'confirm: decline (hook)');
+  assert.equal(asks().length, 3);
+  assert.match(step('Confirmation:'), /asked for more than yes or no, so declined/);
+  await close();
+});
+
 test('looking into a folder outside the project waits for the button, once per folder and thread', async () => {
   const { beckon, slack, done, close, home } = await setup();
   const neighbour = tempDir('beckon-other-');

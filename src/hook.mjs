@@ -1,7 +1,8 @@
 import { request } from 'node:http';
 
-// The hook Claude Code runs before each tool use (PreToolUse) and whenever it would show a
-// permission prompt (PermissionRequest). It asks the beckon daemon what to do. If the daemon
+// The hook Claude Code runs before each tool use (PreToolUse), whenever it would show a
+// permission prompt (PermissionRequest), and when a connector asks the person something in the
+// middle of a tool call (Elicitation). It asks the beckon daemon what to do. If the daemon
 // cannot be reached the answer is "deny": an unanswered approval must never turn into a yes.
 
 export function hookOutput(kind, answer) {
@@ -26,6 +27,12 @@ export function hookOutput(kind, answer) {
   if (kind === 'stop') {
     if (decision !== 'block') return '';
     return JSON.stringify({ decision: 'block', reason: answer.message });
+  }
+  if (kind === 'elicit') {
+    // Always an answer, and "yes" only with nothing to fill in: with no answer Claude Code
+    // waits for a dialog that a run does not have.
+    const out = decision === 'allow' ? { action: 'accept', content: {} } : { action: 'decline' };
+    return JSON.stringify({ hookSpecificOutput: { hookEventName: 'Elicitation', ...out } });
   }
   return '';
 }
