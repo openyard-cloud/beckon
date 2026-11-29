@@ -25,6 +25,8 @@ const STOP_WORDS = /^(stop|cancel|abort)[.!]*$/i;
 const ELICIT_AFTER_ALLOW_MS = 60_000;
 // The connector of an MCP tool, as Claude Code spells it in tool names (mcp__<server>__<tool>):
 // "claude.ai Supabase" is "claude_ai_Supabase" there.
+// Tool calls that stay open for as long as the work they hand out takes.
+const LONG_BY_NATURE = /^(Agent|Task|Skill|Workflow)$/;
 const connectorOf = (tool) => /^mcp__(.+?)__/.exec(String(tool))?.[1].replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() ?? null;
 const PROJECT_PREFIX = /^([a-z0-9][a-z0-9._-]*):\s*/i;
 const AGENT_TAG = /^@([a-z0-9][a-z0-9_-]*)\b[:,]?\s*/i;
@@ -188,6 +190,7 @@ export class Beckon {
     this.loadSchedules();
     if (background) {
       this.timers.push(setInterval(() => this.tick().catch((e) => this.log(`Schedule check failed: ${e.message}`)), TICK_MS));
+      this.timers.push(setInterval(() => this.checkSteps().catch((e) => this.log(`Long step check failed: ${e.message}`)), TICK_MS));
       this.timers.push(setInterval(() => this.gc().catch((e) => this.log(`Cleanup failed: ${e.message}`)), GC_MS));
       this.gc().catch((e) => this.log(`Cleanup failed: ${e.message}`));
       this.timers.push(setInterval(() => this.checkAccount(), ACCOUNT_MS));
@@ -1061,12 +1064,65 @@ export class Beckon {
         if (e.type === 'system' && e.subtype === 'background_tasks_changed') run.background = e.tasks?.length ?? 0;
         if (e.type === 'system' && e.subtype === 'init') this.noteConnections(t.project, e.mcp_servers);
         if (run.progress.push(e)) this.refresh(key);
+        this.trackSteps(run, e);
         this.trackSubagent(key, run, project, e).catch((err) => this.log(`Subagent message in ${key} failed: ${err.message}`));
       },
     });
     if (res.sessionId) t.started = true;
     this.state.save();
     return res;
+  }
+
+  // The tool calls of a run that have started and not come back yet (run.steps), the lead's and
+  // each member's, for checkSteps.
+  trackSteps(run, e) {
+    const content = Array.isArray(e.message?.content) ? e.message.content : [];
+    run.steps ??= new Map();
+    if (e.type === 'assistant') {
+      for (const c of content) {
+        if (c.type !== 'tool_use' || !c.id) continue;
+        run.steps.set(c.id, { tool: String(c.name), text: inputText(c.name, c.input), parent: e.parent_tool_use_id ?? null, at: this.now(), notice: null });
+      }
+    } else if (e.type === 'user') {
+      for (const c of content) {
+        if (c.type !== 'tool_result') continue;
+        const step = run.steps.get(c.tool_use_id);
+        run.steps.delete(c.tool_use_id);
+        // A member that is back takes its open steps with it.
+        for (const [id, s] of run.steps) if (s.parent === c.tool_use_id) run.steps.delete(id);
+        if (step?.notice?.ts) {
+          const after = `:white_check_mark: That step came back after ${duration(this.now() - step.at)}.`;
+          this.slack.call('chat.update', { channel: step.notice.channel, ts: step.notice.ts, text: after, blocks: [section(after)] }).catch(() => {});
+        }
+      }
+    }
+  }
+
+  // A tool call takes seconds, or minutes for a build. One that has been open far longer has
+  // most likely stopped answering (a connector waiting for something, a command waiting for
+  // input), and nothing ends it: the card would say "Working" for as long as nobody looks. So
+  // the thread is told once, with whose step it is and what it is, and the person decides. Time
+  // spent waiting for a button in Slack does not count.
+  async checkSteps() {
+    const limit = (this.config.longStepMinutes ?? 0) * 60_000;
+    if (!limit) return;
+    for (const [key, run] of this.running) {
+      if (run.status !== 'working') continue;
+      const t = this.state.threads[key];
+      for (const step of run.steps?.values() ?? []) {
+        if (step.notice || LONG_BY_NATURE.test(step.tool)) continue;
+        const open = this.now() - Math.max(step.at, run.waitEndedAt ?? 0);
+        if (open < limit) continue;
+        const sub = step.parent ? run.subs?.get(step.parent) : null;
+        const who = sub?.agent?.name ?? t.agent ?? 'The run';
+        const mentions = this.config.users.map((u) => `<@${u}>`).join(' ');
+        const said = sub?.text ? `\nBefore it, ${who} said: _${escapeMrkdwn(oneLine(sub.text, 300))}_` : '';
+        const body = `:hourglass_flowing_sand: ${mentions} *${escapeMrkdwn(who)}* has been in one step for ${duration(open)}, longer than a step takes:\n\`\`\`${escapeMrkdwn(oneLine(`${step.tool === 'Bash' ? '' : `${step.tool} `}${step.text}`, 600))}\`\`\`${said}\nIt may have stopped answering. *Stop* on the card ends the run; leave it if this step is meant to take this long.`;
+        step.notice = {};
+        const posted = await this.post(t.channel, t.threadTs, `${who} has been in one step for ${duration(open)}`, [section(body)]);
+        step.notice = { channel: posted.channel ?? t.channel, ts: posted.ts };
+      }
+    }
   }
 
   // The connectors and MCP servers a run started with (from Claude Code's init event), for
@@ -1613,7 +1669,10 @@ export class Beckon {
       await this.slack.call('chat.update', { channel: m.channel, ts: m.ts, text: `${request.label}: ${result.status}`, blocks: [section(done)] }).catch(() => {});
     }
     run.progress.setTask(stepId, ['filled', 'delivered'].includes(result.status) ? 'complete' : 'error', outcome.replace(/^:[a-z_]+: /, ''));
-    if (run.status === 'waiting' && ![...this.approvals.values()].some((x) => x.key === key)) run.status = 'working';
+    if (run.status === 'waiting' && ![...this.approvals.values()].some((x) => x.key === key)) {
+      run.status = 'working';
+      run.waitEndedAt = this.now();
+    }
     this.refresh(key);
     return result;
   }
@@ -1666,6 +1725,7 @@ export class Beckon {
     const run = this.running.get(a.key);
     if (run && run.status === 'waiting' && ![...this.approvals.values()].some((x) => x.key === a.key)) {
       run.status = 'working';
+      run.waitEndedAt = this.now();
       this.refresh(a.key);
     }
     let note;

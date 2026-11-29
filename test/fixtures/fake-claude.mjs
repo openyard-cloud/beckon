@@ -7,6 +7,7 @@
 //                   connector asks to confirm it (Elicitation hook, or with no such hook a control
 //                   request on the output). CONFIRMONLY: the question with no call before it.
 //                   CONFIRMFORM: a question with a field to fill in
+//   STUCK           a connector call that comes back only after 1.5 seconds, with no hook
 //   BACKGROUND      end a turn with a background task running, then answer the next input
 //   LIVE            wait up to 3 seconds for a message on the input, then say what it heard
 //   SLOW            finish after 0.7 seconds
@@ -68,7 +69,7 @@ const confirm = prompt.match(/CONFIRM(ONLY|FORM)?/);
 if (confirm) {
   const tool = 'mcp__claude_ai_Supabase__execute_sql';
   const input = { project_id: 'p', query: 'delete from sessions where id = 1 returning id' };
-  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: tool, input }] } });
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'q1', name: tool, input }] } });
   const pre = confirm[1] ? null : runHook('PreToolUse', { tool_name: tool, tool_input: input });
   let result;
   if (pre?.hookSpecificOutput?.permissionDecision === 'deny') {
@@ -88,6 +89,11 @@ if (confirm) {
     result = `confirm: ${answer.action} (${by})`;
   }
   emit({ type: 'result', subtype: 'success', is_error: false, result, num_turns: 2 });
+} else if (prompt.includes('STUCK')) {
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'k1', name: 'mcp__claude_ai_Supabase__execute_sql', input: { query: 'delete from sessions where id = 1' } }] } });
+  await new Promise((r) => setTimeout(r, 1500));
+  emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'k1', content: 'ok' }] } });
+  emit({ type: 'result', subtype: 'success', is_error: false, result: 'unstuck', num_turns: 2 });
 } else if (run || perm) {
   const command = (run ?? perm)[1].trim();
   const input = { command };

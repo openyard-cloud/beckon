@@ -220,6 +220,8 @@ Some connectors ask "are you sure?" themselves in the middle of a call, as Supab
 
 When a request is denied, Claude is told not to reach the same result another way. A request nobody answers within `approvalTimeoutMinutes` is denied.
 
+A step that stays open for `longStepMinutes` (15 by default) without waiting for you is most likely stuck: a connector that stopped answering, a command waiting for input. The thread is told once, with whose step it is, what it is and what that agent last said, so you can press **Stop** instead of finding "Working" an hour later. The message is taken back if the step ends after all.
+
 ## Screen control (optional)
 
 Some work has no command line: a dialog in Xcode, a form in a web console. beckon can give Claude the screen through [openyard-cloud/Peekaboo](https://github.com/openyard-cloud/Peekaboo), a fork of Peekaboo with an [action guard](https://github.com/openyard-cloud/Peekaboo/blob/main/docs/openyard-guard.md):
@@ -397,6 +399,7 @@ Limits:
     }
   ],
   "approvalTimeoutMinutes": 60,
+  "longStepMinutes": 15,                  // a step still open after this is named in the thread; 0 = never
   "maxParallel": 3,                       // runs at once; more wait in a queue
   "maxHandoffs": 3,                       // agents handing a thread on, in a row, before a person must reply
   "contextWindow": 200000,                // a thread's session is compacted near this many tokens; 0 = Claude's own limit

@@ -296,6 +296,57 @@ test('a connector\'s own "are you sure?" is answered from Slack instead of holdi
   await close();
 });
 
+test('a step that stays open far longer than a step takes is named in the thread, once', async () => {
+  let clock = Date.now();
+  const { beckon, slack, done, close } = await setup({ beckonOptions: { now: () => clock } });
+  const notices = () => slack.posts().filter((p) => /has been in one step for/.test(p.text ?? ''));
+  const key = () => Object.keys(beckon.state.threads).at(-1);
+
+  await beckon.handleEvent(mention('STUCK'));
+  await waitFor(() => beckon.running.get(key())?.steps?.has('k1'));
+  // A member's step too, with what the member last said; the Agent call that holds a member
+  // open is not a step of its own.
+  const run = beckon.running.get(key());
+  run.subs = new Map([['a1', { agent: { name: 'dev' }, text: 'Logout returned 401. I will remove that session row.' }]]);
+  beckon.trackSteps(run, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a1', name: 'Agent', input: {} }] } });
+  beckon.trackSteps(run, { type: 'assistant', parent_tool_use_id: 'a1', message: { content: [{ type: 'tool_use', id: 'm1', name: 'Bash', input: { command: 'sleep 999' } }] } });
+  clock += 14 * 60_000;
+  await beckon.checkSteps();
+  assert.equal(notices().length, 0, 'not yet');
+  clock += 2 * 60_000;
+  await beckon.checkSteps();
+  await beckon.checkSteps();
+  assert.equal(notices().length, 2, 'said once for each step');
+  assert.match(notices()[0].blocks[0].text.text, /<@U1> \*The run\* has been in one step for 16m 00s/);
+  assert.match(notices()[0].blocks[0].text.text, /mcp__claude_ai_Supabase__execute_sql \{"query":"delete from sessions where id = 1"\}/);
+  assert.match(notices()[1].blocks[0].text.text, /\*dev\* has been in one step for 16m 00s[\s\S]*```sleep 999```\nBefore it, dev said: _Logout returned 401\. I will remove that session row\._/);
+  await done();
+  assert.equal(slack.find('chat.update', (u) => /That step came back after 16m/.test(u.text)).length, 1, 'and taken back when the step ends');
+
+  // Waiting for a button is not a stuck step, and the wait does not count afterwards.
+  await beckon.handleEvent(mention('CONFIRM'));
+  await waitFor(() => beckon.approvals.size === 1);
+  clock += 40 * 60_000;
+  await beckon.checkSteps();
+  assert.equal(notices().length, 2);
+  const ask =slack.posts().filter((p) => p.text?.startsWith('Approval needed')).at(-1);
+  await beckon.handleInteractive(click('beckon_allow', ask.blocks[1].elements.find((e) => e.action_id === 'beckon_allow').value));
+  await beckon.checkSteps();
+  await done();
+  assert.equal(notices().length, 2);
+
+  // longStepMinutes: 0 turns it off.
+  const off = await setup({ config: { longStepMinutes: 0 }, beckonOptions: { now: () => clock } });
+  await off.beckon.handleEvent(mention('STUCK'));
+  await waitFor(() => off.beckon.running.size === 1 && [...off.beckon.running.values()][0].steps?.has('k1'));
+  clock += 60 * 60_000;
+  await off.beckon.checkSteps();
+  assert.equal(off.slack.posts().filter((p) => /has been in one step for/.test(p.text ?? '')).length, 0);
+  await off.done();
+  await off.close();
+  await close();
+});
+
 test('looking into a folder outside the project waits for the button, once per folder and thread', async () => {
   const { beckon, slack, done, close, home } = await setup();
   const neighbour = tempDir('beckon-other-');
