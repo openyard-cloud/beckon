@@ -35,6 +35,16 @@ export class FakeSlack {
     return { id: 'F1' };
   }
 
+  // Files people shared, by address: { type, bytes }. Anything else answers like Slack does
+  // without the files:read scope.
+  async download(url, { maxBytes = Infinity } = {}) {
+    this.calls.push({ method: 'download', body: { url } });
+    const f = this.files?.[url];
+    if (!f) throw Object.assign(new Error('Slack file download failed: missing_scope'), { code: 'missing_scope' });
+    if (f.bytes.length > maxBytes) throw Object.assign(new Error('Slack file download failed: too_large'), { code: 'too_large' });
+    return f;
+  }
+
   posts() {
     return this.calls.filter((c) => c.method === 'chat.postMessage').map((c) => c.body);
   }

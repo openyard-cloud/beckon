@@ -70,6 +70,18 @@ export class SlackApi {
     });
     return { id };
   }
+
+  // The bytes of a file someone shared in Slack. Needs the files:read scope: without it Slack
+  // answers with its sign-in page rather than an error, so an HTML answer counts as refused.
+  async download(url, { maxBytes = 20 * 1024 ** 2 } = {}) {
+    const res = await this.fetch(url, { headers: { authorization: `Bearer ${this.token}` } });
+    if (!res.ok) throw new SlackError('file download', `http_${res.status}`);
+    const type = String(res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (type === 'text/html') throw new SlackError('file download', 'missing_scope', 'the app needs the files:read scope');
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (bytes.length > maxBytes) throw new SlackError('file download', 'too_large');
+    return { type, bytes };
+  }
 }
 
 // Socket Mode: Slack pushes events over a WebSocket opened from this machine, so beckon needs

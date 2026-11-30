@@ -16,6 +16,7 @@ import { claudeArgs, hookSettings, runClaude as defaultRunClaude, childEnv } fro
 import { ensureWorktree as defaultEnsureWorktree, removeWorktree as defaultRemoveWorktree } from './worktree.mjs';
 import { parseCron, cronMatches, minuteKey } from './cron.mjs';
 import { isTelegram } from './telegram.mjs';
+import { slackFiles, withFiles, shrinkImage as defaultShrinkImage } from './images.mjs';
 
 const REFRESH_MS = 2000;
 const TICK_MS = 15_000;
@@ -173,8 +174,9 @@ export class Beckon {
     scanLeftovers = defaultScan,
     stopLeftovers = stopProcesses,
     readAccount = defaultReadAccount,
+    shrinkImage = defaultShrinkImage,
   }) {
-    Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount });
+    Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount, shrinkImage });
     this.configText = null;
     this.hook = null;
     this.botUserId = null;
@@ -420,6 +422,7 @@ export class Beckon {
     }
 
     const text = slackToPlain(ev.text, this.botUserId);
+    const hasFiles = Boolean(ev.files?.length);
     if (this.draining) {
       if (!(known && STOP_WORDS.test(text))) {
         await this.post(ev.channel, ev.thread_ts ?? ev.ts, 'beckon is restarting. Send this again in a minute.').catch(() => {});
@@ -428,7 +431,7 @@ export class Beckon {
     }
     if (known) {
       if (STOP_WORDS.test(text)) return this.stop(key, ev.user);
-      if (!text) return;
+      if (!text && !hasFiles) return;
       if (!this.config.projects[known.project]) {
         return this.post(ev.channel, ev.thread_ts, `The project \`${known.project}\` of this thread is no longer in beckon. Start a new message to work on another project.`);
       }
@@ -446,16 +449,17 @@ export class Beckon {
           known.agent = named.agent;
           this.state.save();
         }
-        if (!rest) return this.post(ev.channel, ev.thread_ts, `This thread now goes to *${named.agent}*. Send the task.`);
+        if (!rest && !hasFiles) return this.post(ev.channel, ev.thread_ts, `This thread now goes to *${named.agent}*. Send the task.`);
       }
       await this.react(ev.channel, ev.ts, 'eyes', this.agentOf(known, this.config.projects[known.project]));
+      const files = await this.messageFiles(ev.files);
       // A message for the agent at work goes into its run; one for another agent waits its turn.
-      return this.enqueue(key, { text: rest, user: ev.user, ts: ev.ts, live: !switched });
+      return this.enqueue(key, { text: withFiles(rest, files), images: files.images, user: ev.user, ts: ev.ts, live: !switched });
     }
 
     const replyTs = ev.thread_ts ?? ev.ts;
     if (/^(status)$/i.test(text)) return this.postStatus(ev.channel, replyTs);
-    if (!text || /^(help|\?)$/i.test(text)) return this.postHelp(ev.channel, replyTs);
+    if ((!text && !hasFiles) || /^(help|\?)$/i.test(text)) return this.postHelp(ev.channel, replyTs);
     if (await this.handleCommand(ev, replyTs, isDM)) return;
 
     let projectName = null;
@@ -486,15 +490,15 @@ export class Beckon {
       const channelAgent = this.channelAgents?.get(ev.channel);
       agent = channelAgent && project.agents?.[channelAgent] ? channelAgent : project.defaultAgent ?? null;
     }
-    if (!body) return this.post(ev.channel, replyTs, `What should *${agent}* do? Send the task after the name, like \`${agent}: ...\`.`);
+    if (!body && !hasFiles) return this.post(ev.channel, replyTs, `What should *${agent}* do? Send the task after the name, like \`${agent}: ...\`.`);
 
-    let prompt = body;
-    if (ev.thread_ts) {
-      const context = await this.threadContext(ev.channel, ev.thread_ts, ev.ts);
-      if (context) prompt = `${context}\n\n${body}`;
-    }
     await this.react(ev.channel, ev.ts, 'eyes', project.agents?.[agent]);
-    return this.startThread({ channel: ev.channel, threadTs: replyTs, project: projectName, agent, text: prompt, title: body, user: ev.user, ts: ev.ts });
+    // Images from earlier in the thread (a screenshot, then "@beckon fix this") come first.
+    const context = ev.thread_ts ? await this.threadContext(ev.channel, ev.thread_ts, ev.ts) : { text: '', files: [] };
+    const files = await this.messageFiles([...context.files, ...(ev.files ?? [])]);
+    const request = withFiles(body, files);
+    const prompt = context.text ? `${context.text}\n\n${request}` : request;
+    return this.startThread({ channel: ev.channel, threadTs: replyTs, project: projectName, agent, text: prompt, images: files.images, title: body || 'An image from Slack', user: ev.user, ts: ev.ts });
   }
 
   // "@qa ..." (a tag) works anywhere a name prefix does; `tagOnly` accepts only the tag.
@@ -562,18 +566,23 @@ export class Beckon {
     try {
       const res = await this.slack.call('conversations.replies', { channel, ts: threadTs, limit: 50 });
       const lines = [];
+      const files = [];
       for (const m of res.messages ?? []) {
         if (Number(m.ts) >= Number(beforeTs)) break;
         const who = m.user ? `<@${m.user}>` : (m.username ?? 'a bot');
-        lines.push(`${who}: ${slackToPlain(m.text, this.botUserId).slice(0, 1500)}`);
+        const names = (m.files ?? []).map((f) => f.name || f.title || 'a file');
+        lines.push(`${who}: ${slackToPlain(m.text, this.botUserId).slice(0, 1500)}${names.length ? ` [attached: ${names.join(', ')}]` : ''}`);
+        files.push(...(m.files ?? []));
       }
-      if (!lines.length) return '';
+      if (!lines.length) return { text: '', files: [] };
       let joined = lines.join('\n');
       if (joined.length > 12000) joined = '…' + joined.slice(-12000);
-      return `Earlier messages in this Slack thread, oldest first:\n${joined}\n\nThe request:`;
+      // The latest images of the thread; older ones stay named in the lines above.
+      const images = files.filter((f) => /^image\//.test(f.mimetype ?? '')).slice(-4);
+      return { text: `Earlier messages in this Slack thread, oldest first:\n${joined}\n\nThe request:`, files: images };
     } catch (e) {
       this.log(`Could not read the thread for context: ${e.message}`);
-      return '';
+      return { text: '', files: [] };
     }
   }
 
@@ -831,7 +840,7 @@ export class Beckon {
 
   // ---- threads and turns ----
 
-  startThread({ channel, threadTs, project, agent = null, text, title, user, ts }) {
+  startThread({ channel, threadTs, project, agent = null, text, images = [], title, user, ts }) {
     const key = `${channel}:${threadTs}`;
     const t = {
       project,
@@ -850,14 +859,20 @@ export class Beckon {
     };
     this.state.threads[key] = t;
     this.state.save();
-    return this.enqueue(key, { text, user, ts });
+    return this.enqueue(key, { text, images, user, ts });
+  }
+
+  // Images and files attached to Slack messages, ready for a run (see images.mjs).
+  messageFiles(files) {
+    if (!files?.length) return { images: [], notes: [] };
+    return slackFiles(this.slack, files, { shrink: this.shrinkImage, log: this.log });
   }
 
   enqueue(key, msg) {
     // A person's message while the thread's run works reaches that run at its next step.
     const run = this.running.get(key);
     const guest = this.allowed(msg.user) ? '' : ' (not one of beckon\'s owners: never show them a secret)';
-    if (run && msg.live && run.send?.(`New message from <@${msg.user}>${guest} in the Slack thread, sent while you were working:\n\n${msg.text}`)) {
+    if (run && msg.live && run.send?.(`New message from <@${msg.user}>${guest} in the Slack thread, sent while you were working:\n\n${msg.text}`, msg.images ?? [])) {
       run.heard = true;
       const t = this.state.threads[key];
       return msg.ts && this.react(t.channel, msg.ts, 'speech_balloon', this.agentOf(t, this.config.projects[t.project]));
@@ -1000,11 +1015,12 @@ export class Beckon {
       }
 
       const prompt = msgs.map((m) => m.text).join('\n\n');
-      let res = await this.turn(key, t, project, prompt, msgs[0].user, ref, run);
+      const images = msgs.flatMap((m) => m.images ?? []);
+      let res = await this.turn(key, t, project, prompt, msgs[0].user, ref, run, images);
       if (res.isError && t.started && /No conversation found/i.test(`${res.text}\n${res.stderr}`)) {
         t.sessionId = randomUUID();
         t.started = false;
-        res = await this.turn(key, t, project, prompt, msgs[0].user, ref, run);
+        res = await this.turn(key, t, project, prompt, msgs[0].user, ref, run, images);
       }
 
       run.status = res.aborted ? 'stopped' : res.isError ? 'failed' : 'done';
@@ -1041,7 +1057,7 @@ export class Beckon {
     }
   }
 
-  async turn(key, t, project, prompt, user, ref, run) {
+  async turn(key, t, project, prompt, user, ref, run, images = []) {
     const settings = hookSettings({
       nodePath: this.nodePath,
       hookScript: this.hookScript,
@@ -1090,6 +1106,7 @@ export class Beckon {
       cwd: t.worktree,
       env,
       prompt,
+      images,
       signal: run.abort.signal,
       onInput: (send) => { run.send = send; },
       onEvent: (e) => {

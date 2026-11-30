@@ -109,6 +109,41 @@ test('a mention starts a thread, a reply resumes the same session', async () => 
   await close();
 });
 
+test('images attached in Slack reach Claude as images: with words, alone, and from earlier in the thread', async () => {
+  const { beckon, slack, done, close } = await setup();
+  const file = (name) => ({ id: `F-${name}`, name, mimetype: 'image/png', size: 4, original_w: 400, original_h: 800, url_private_download: `https://files/${name}`, url_private: `https://files/${name}` });
+  slack.files = { 'https://files/a.png': { type: 'image/png', bytes: Buffer.from('aaaa') }, 'https://files/b.png': { type: 'image/png', bytes: Buffer.from('bbbb') } };
+
+  const first = mention('phần này hơi trống', { subtype: 'file_share', files: [file('a.png')] });
+  await beckon.handleEvent(first);
+  await done();
+  assert.ok(slack.texts().includes('echo: [image image/png] phần này hơi trống'), slack.texts().join('\n'));
+
+  // A reply with only a picture is still a message.
+  await beckon.handleEvent(msg({ subtype: 'file_share', text: '', thread_ts: first.ts, files: [file('b.png')] }));
+  await done();
+  assert.ok(slack.texts().includes('echo: [image image/png] See the attached image.'));
+
+  // Mentioned under someone's screenshot: the screenshot comes along, and is named in the thread lines.
+  const root = msg({ text: 'trang hồ sơ', files: [file('a.png')] });
+  slack.replies[root.ts] = [{ ts: root.ts, user: 'U2', text: 'trang hồ sơ', files: [file('a.png')] }];
+  await beckon.handleEvent(mention('xem giúp', { thread_ts: root.ts }));
+  await done();
+  const last = slack.texts().find((t) => t?.includes('xem giúp'));
+  assert.match(last, /^echo: \[image image\/png\] Earlier messages/);
+  assert.match(last, /<@U2>: trang hồ sơ \[attached: a\.png\]/);
+  await close();
+});
+
+test('an image beckon cannot download is named to Claude instead of dropped', async () => {
+  const { beckon, slack, done, close } = await setup();
+  await beckon.handleEvent(mention('xem ảnh', { files: [{ id: 'F9', name: 'x.png', mimetype: 'image/png', size: 4, original_w: 10, original_h: 10, url_private_download: 'https://files/x.png' }] }));
+  await done();
+  const reply = slack.texts().find((t) => t?.startsWith('echo:'));
+  assert.match(reply, /^echo: xem ảnh\n\n\(x\.png is attached, but beckon cannot download files yet: its Slack app needs the files:read scope/);
+  await close();
+});
+
 test('an approval button from a run that no longer exists says so instead of doing nothing', async () => {
   const { beckon, slack, close } = await setup();
   const stale = { ...click('beckon_allow', 'gone-approval-id'), message: { ts: '111.222' } };
