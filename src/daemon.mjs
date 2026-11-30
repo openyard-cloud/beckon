@@ -15,6 +15,7 @@ import { matchRule, inputText, outsideArea } from './policy.mjs';
 import { claudeArgs, hookSettings, runClaude as defaultRunClaude, childEnv } from './claude.mjs';
 import { ensureWorktree as defaultEnsureWorktree, removeWorktree as defaultRemoveWorktree } from './worktree.mjs';
 import { parseCron, cronMatches, minuteKey } from './cron.mjs';
+import { isTelegram } from './telegram.mjs';
 
 const REFRESH_MS = 2000;
 const TICK_MS = 15_000;
@@ -346,7 +347,7 @@ export class Beckon {
   }
 
   threadLink(channel, threadTs) {
-    if (!this.teamUrl) return null;
+    if (!this.teamUrl || isTelegram(channel)) return null; // Telegram has no link to a message in a private chat
     return `${this.teamUrl.replace(/\/?$/, '/')}archives/${channel}/p${threadTs.replace('.', '')}`;
   }
 
@@ -934,8 +935,10 @@ export class Beckon {
         lines.push(`- The project's other agents work in the same Slack channel: ${list}. People give one a task by tagging it, like "@${others[0]} ...". To hand the work on when the next step belongs to another role, end your final message with one line that starts with the tag and says what to do, like "@${others[0]} check the booking flow in PR #12". beckon then gives that agent this thread, worktree and conversation. Hand on only when that role is really needed next; never hand back and forth, and if a person must decide something, ask them instead of tagging an agent.`);
       }
     }
-    if (project.instructions) lines.push('', project.instructions);
-    return lines.join('\n');
+    // The lines above were written for Slack; in a Telegram chat they speak of Telegram.
+    const said = isTelegram(t.channel) ? lines.map((l) => l.replaceAll('Slack thread', 'Telegram chat').replaceAll('Slack channel', 'Telegram chat').replaceAll('Slack', 'Telegram')) : lines;
+    if (project.instructions) said.push('', project.instructions);
+    return said.join('\n');
   }
 
   async runTurn(key) {

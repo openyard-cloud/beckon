@@ -35,7 +35,7 @@ Mention `@beckon` with a task. It starts Claude Code in a fresh git worktree of 
 
 - Node.js 22 or newer, git, and [Claude Code](https://code.claude.com/docs) installed and logged in on the host
 - macOS or Linux
-- A Slack workspace where you can create an app
+- A Slack workspace where you can create an app, or a Telegram account
 
 ## Set up
 
@@ -48,7 +48,7 @@ beckon init
 `beckon init` walks you through the rest in about five minutes:
 
 1. It checks that Claude Code is installed and logged in.
-2. It opens Slack's page for a new app with beckon's manifest filled in. You press Create and Install, then paste the two tokens it asks for. Each token is checked with Slack before it is saved in `~/.beckon/env`, which only you can read. Tokens are not shown while you paste them.
+2. It asks whether you talk to beckon in Slack or in Telegram. For Slack, it opens Slack's page for a new app with beckon's manifest filled in. You press Create and Install, then paste the two tokens it asks for. For Telegram, you make a bot with @BotFather and paste its one token (see [Telegram](#telegram)). Each token is checked before it is saved in `~/.beckon/env`, which only you can read. Tokens are not shown while you paste them.
 3. It asks which repository is the first project (the one you are in, by default) and what to call it.
 4. You send `@beckon hello` in the channel for that project (Slack offers to invite beckon), or a direct message. beckon learns your member ID and the channel from that message and answers in the thread, so there are no IDs to look up.
 5. It writes `~/.beckon/config.json`, runs `beckon doctor`, and offers to keep beckon running in the background.
@@ -105,6 +105,33 @@ beckon-attach $TMPDIR/checkout.mp4 --title "Checkout on iPhone 15" --comment "Pa
 ```
 
 Only images, videos and PDFs go (up to 1 GB), checked by their content rather than their name, so a settings or key file cannot be sent by renaming it. A file in a temporary folder is deleted once it is in Slack. In a team, the lead hands the command to the member doing the recording. This needs the `files:write` scope: apps made from an older manifest add it under *OAuth & Permissions > Bot Token Scopes* and reinstall the app. Until then Claude says the file could not be sent. Ask for another place ("upload to Google Drive") and it goes there instead.
+
+### Telegram
+
+beckon works in Telegram the way it does in Slack, with one token and no app to set up.
+
+1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, give the bot a name and a username that ends in `bot`, and copy the token it answers with.
+2. Run `beckon init`, choose Telegram and paste the token.
+3. Open your bot, press **Start** and send `hello`. beckon learns that you are its owner and answers.
+
+Then give it work by messaging the bot:
+
+| You do | beckon does |
+| --- | --- |
+| Send the bot a message | Starts a task in the default project |
+| Send another message within an hour | Continues the same task |
+| Reply to one of beckon's messages | Continues the task that message belongs to, whenever you reply |
+| `/new`, or `/new fix the signup form` | Starts a fresh task with your next message, or with the words after it |
+| `/stop` | Stops the task at hand |
+| `/status`, `/help`, `/projects` | The same commands as in Slack, with a slash |
+| In a group: `@yourbot fix the signup form` | Starts a task for the project the group is linked to. Reply to its answer to continue. |
+| In a group: `@yourbot link myapp` | Sends that group's tasks to the project `myapp` (owners only) |
+
+Risky steps show **Allow** and **Deny** buttons under the message, and only owners can press them. Steps show live in one message that beckon keeps editing. `beckon-attach` sends screenshots, videos and PDFs to the chat, up to 50 MB (10 MB for a picture shown as a photo).
+
+In the config, a Telegram person is `UTG` followed by their numeric Telegram ID, like `"users": ["UTG123456789"]`, and a group is `TGN` followed by its ID without the minus sign. `beckon init` and the `link` command write these for you. Slack and Telegram can run side by side: put both sets of tokens in `~/.beckon/env`, and list people from both in `users`.
+
+What Telegram does not do yet: beckon cannot read files you send to the bot, and a bot sees a group message only when it is mentioned, replied to, or sent as a command (Telegram's privacy mode, the default). One bot belongs to one beckon: two beckon processes on the same bot take each other's messages.
 
 ### Which project a message goes to
 
@@ -368,7 +395,7 @@ Limits:
 
 ```jsonc
 {
-  "users": ["U0123ABCD"],                 // the owners: they approve, press buttons and change settings
+  "users": ["U0123ABCD"],                 // the owners: they approve, press buttons and change settings (Telegram: "UTG123456789")
   "openChannels": true,                   // anyone in a channel beckon is in may give it work; false: users only
   "projects": {
     "myapp": {
@@ -486,7 +513,8 @@ Every API call needs the token in `~/.beckon/ui-token`. The menu bar app serves 
 - **Files sent to Slack.** `beckon-attach` uploads only images, videos and PDFs, told apart by their first bytes, and only into the thread of the run that sent them.
 - **Approval guards.** The approval hook fails closed. If the beckon process is unreachable, the action is denied.
 - **What the rules match.** Always-asked rules match command text, which catches routine mistakes but is not a sandbox. Give the host's CLIs only the access you would give the agent, and protect `main` with branch protection as well.
-- **Tokens.** `~/.beckon/env` holds your Slack tokens. `beckon init` creates it with mode 600, and `beckon doctor` fixes the mode if it drifts.
+- **Telegram.** Anyone can find a bot by its username and write to it. beckon takes work in a private chat only from the people in `users`; a stranger gets one line saying so. In a group the bot is in, anyone in the group can give it work, as in a Slack channel (`openChannels`).
+- **Tokens.** `~/.beckon/env` holds your Slack and Telegram tokens. `beckon init` creates it with mode 600, and `beckon doctor` fixes the mode if it drifts.
 
 ## Terms of use
 

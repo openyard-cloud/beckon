@@ -2,6 +2,7 @@ import { existsSync, writeFileSync, mkdirSync, statSync, chmodSync, readFileSync
 import { execFile } from 'node:child_process';
 import { homePaths, beckonHome, loadEnvFile, loadConfig } from './config.mjs';
 import { SlackApi } from './slack.mjs';
+import { TelegramChat } from './telegram.mjs';
 
 export const CONFIG_TEMPLATE = {
   users: ['U0000000000'],
@@ -33,6 +34,8 @@ export const ENV_TEMPLATE = `# beckon reads these at start. Keep this file priva
 SLACK_BOT_TOKEN=
 # App token: Slack app > Basic Information > App-Level Tokens, with the connections:write scope.
 SLACK_APP_TOKEN=
+# Telegram, instead of Slack or next to it: the token @BotFather gives for /newbot.
+# TELEGRAM_BOT_TOKEN=
 # Linux servers only, when claude is not logged in interactively: run "claude setup-token" and paste it here.
 # CLAUDE_CODE_OAUTH_TOKEN=
 `;
@@ -61,7 +64,7 @@ function run(cmd, args, opts = {}) {
 }
 
 // Each check returns [ok, message]. ok is true, false, or 'warn'.
-export async function doctor(env = process.env) {
+export async function doctor(env = process.env, { telegram = (token) => new TelegramChat(token) } = {}) {
   const out = [];
   const add = (ok, msg) => out.push([ok, msg]);
   const paths = homePaths(beckonHome(env));
@@ -115,10 +118,23 @@ export async function doctor(env = process.env) {
     add(existsSync(p.path) && inside.ok, existsSync(p.path) ? `Project ${p.name}: ${p.path}${inside.ok ? '' : ' is not a git repository'}` : `Project ${p.name}: ${p.path} does not exist`);
   }
 
+  // Slack (two tokens) or Telegram (one): either is enough, and both may be set.
   const botToken = env.SLACK_BOT_TOKEN;
   const appToken = env.SLACK_APP_TOKEN;
-  if (!botToken) add(false, `SLACK_BOT_TOKEN is missing in ${paths.env}`);
-  if (!appToken) add(false, `SLACK_APP_TOKEN is missing in ${paths.env}`);
+  const telegramToken = env.TELEGRAM_BOT_TOKEN;
+  if (!botToken && !appToken && !telegramToken) add(false, `No Slack or Telegram token in ${paths.env}. Run "beckon init".`);
+  else if (botToken || appToken) {
+    if (!botToken) add(false, `SLACK_BOT_TOKEN is missing in ${paths.env}`);
+    if (!appToken) add(false, `SLACK_APP_TOKEN is missing in ${paths.env}`);
+  }
+  if (telegramToken) {
+    try {
+      const me = await telegram(telegramToken).call('auth.test');
+      add(true, `Telegram bot: @${me.user}`);
+    } catch (e) {
+      add(false, `Telegram bot token: ${e.message}`);
+    }
+  }
   if (botToken) {
     try {
       const auth = await new SlackApi(botToken).call('auth.test');
