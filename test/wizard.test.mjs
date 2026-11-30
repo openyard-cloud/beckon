@@ -86,6 +86,7 @@ test('guided setup: checks the tokens, learns the member and channel from a hell
   const { repo, claude, home, env } = setup();
   const { calls, slack, socketFor } = fakeSlack({ hello: { type: 'app_mention', user: 'UME123', channel: 'CSHOP', ts: '2.0', text: '<@UBOT> hello' } });
   const io = scriptedIO([
+    '',             // Slack or Telegram? the default, Slack
     false,          // open the browser? no
     'xapp-wrong',   // pasted the wrong token first
     'xoxb-bad',     // a bot token Slack rejects
@@ -133,7 +134,7 @@ test('guided setup replaces the template from "init --files" and keeps saved tok
   writeFileSync(join(home, 'config.json'), JSON.stringify(CONFIG_TEMPLATE));
   writeFileSync(join(home, 'env'), '# mine\nSLACK_BOT_TOKEN=xoxb-good\nSLACK_APP_TOKEN=xapp-good\nOTHER=1\n', { mode: 0o600 });
   const { slack, socketFor } = fakeSlack({ hello: { type: 'message', channel_type: 'im', user: 'UME123', channel: 'DME', ts: '3.0' } });
-  const io = scriptedIO(['', repo, 'shop', WAIT, true, true]);
+  const io = scriptedIO(['', '', repo, 'shop', WAIT, true, true]);
   let installed = false;
   const ok = await guidedInit({ io, env, cwd: '/', slack, socketFor, claudeBin: claude, runDoctor: async () => [[true, 'fine']], install: () => { installed = true; } });
   assert.equal(ok, true, io.said.join('\n'));
@@ -152,13 +153,103 @@ test('pressing Enter instead of saying hello asks for the member ID and channel'
   const { repo, claude, home, env } = setup();
   const { slack } = fakeSlack({});
   const socketFor = () => Object.assign(new EventEmitter(), { start: async () => {}, stop() {} });
-  const io = scriptedIO([false, 'xoxb-good', 'xapp-good', '', '', '', 'nope', 'ume123', 'shop', false]);
+  const io = scriptedIO(['slack', false, 'xoxb-good', 'xapp-good', '', '', '', 'nope', 'ume123', 'shop', false]);
   const ok = await guidedInit({ io, env, cwd: repo, slack, socketFor, claudeBin: claude, runDoctor: async () => [[true, 'fine']] });
   assert.equal(ok, true, io.said.join('\n'));
   assert.match(io.said.join('\n'), /start with U or W/);
   const raw = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
   assert.deepEqual(raw.users, ['UME123']);
   assert.deepEqual(raw.projects['my-shop'].channels, ['#shop']);
+});
+
+const TG_TOKEN = '123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+function fakeTelegram({ hello = null } = {}) {
+  const calls = [];
+  const made = [];
+  const telegram = (token, options) => {
+    const t = new EventEmitter();
+    made.push({ token, options, t });
+    t.call = async (method, body = {}) => {
+      calls.push({ token, method, body });
+      if (method === 'auth.test') {
+        if (token !== TG_TOKEN) throw new Error('Telegram getMe failed: Unauthorized');
+        return { ok: true, user: 'acme_beckon_bot', user_id: 'UTG999', team: 'Telegram' };
+      }
+      if (method === 'users.info') return { ok: true, user: { real_name: 'Thi Ho' } };
+      return { ok: true };
+    };
+    t.start = async () => setImmediate(() => hello && t.emit('event', hello));
+    t.stop = async () => { t.stopped = true; };
+    t.forgetTasks = () => { t.forgot = true; };
+    return t;
+  };
+  return { calls, made, telegram };
+}
+
+test('guided setup with Telegram: one token from BotFather, and a hello to the bot makes you its owner', async () => {
+  const { repo, claude, home, env } = setup();
+  const { calls, made, telegram } = fakeTelegram({ hello: { type: 'message', channel_type: 'im', user: 'UTG42', channel: 'TG42', ts: '1800000001.000007', text: 'help' } });
+  const io = scriptedIO([
+    'nothing',              // neither Slack nor Telegram
+    'Telegram',
+    'xoxb-not-telegram',    // not the shape of a Telegram token
+    '999999:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', // the right shape, but Telegram rejects it
+    TG_TOKEN,
+    '',                     // the repository: the default (cwd)
+    '',                     // the project name: the default
+    WAIT,                   // listening for the hello
+    true,                   // is that you? yes
+    false,                  // run in the background? no
+  ]);
+  const ok = await guidedInit({ io, env, cwd: repo, telegram, claudeBin: claude, runDoctor: async () => [[true, 'fine']], install: () => {} });
+  assert.equal(ok, true, io.said.join('\n'));
+
+  const said = io.said.join('\n');
+  assert.match(said, /Type slack or telegram/);
+  assert.match(said, /@BotFather.*\/newbot/);
+  assert.match(said, /does not look like a Telegram bot token/);
+  assert.match(said, /Telegram did not accept it: Telegram getMe failed: Unauthorized/);
+  assert.match(said, /open your bot \(https:\/\/t\.me\/acme_beckon_bot\), press Start and send/);
+  assert.match(said, /\/new starts a fresh one/);
+  assert.ok(!said.includes(TG_TOKEN), 'the token is never printed');
+  assert.ok(!said.includes('manifest_json'), 'no Slack app is asked for');
+  assert.ok(io.asked.some((q) => /Got a message from Thi Ho in a direct message/.test(q)));
+
+  const envFile = join(home, 'env');
+  assert.equal(statSync(envFile).mode & 0o777, 0o600);
+  assert.match(readFileSync(envFile, 'utf8'), new RegExp(`^TELEGRAM_BOT_TOKEN=${TG_TOKEN}$`, 'm'));
+
+  const raw = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
+  assert.deepEqual(raw.users, ['UTG42']);
+  assert.deepEqual(raw.projects['my-shop'].channels, []);
+  assert.equal(raw.defaultProject, 'my-shop');
+  assert.deepEqual(validateConfig(raw).errors, []);
+
+  const reply = calls.find((c) => c.method === 'chat.postMessage');
+  assert.equal(reply.body.channel, 'TG42');
+  const used = made.at(-1);
+  assert.equal(used.options.stateFile, join(home, 'telegram.json'), 'what the setup read is not read again by beckon');
+  assert.equal(used.t.stopped, true);
+  assert.equal(used.t.forgot, true, 'the hello does not count as a task');
+});
+
+test('guided setup with Telegram keeps a saved bot, and takes the Telegram ID by hand', async () => {
+  const { repo, claude, home, env } = setup();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'env'), `TELEGRAM_BOT_TOKEN=${TG_TOKEN}\n`, { mode: 0o600 });
+  const { telegram } = fakeTelegram();
+  const io = scriptedIO(['', '', '', '', '', 'me', '42424242', false]);
+  const ok = await guidedInit({ io, env, cwd: repo, telegram, claudeBin: claude, runDoctor: async () => [[true, 'fine']] });
+  assert.equal(ok, true, io.said.join('\n'));
+  const said = io.said.join('\n');
+  assert.match(said, /already set up: @acme_beckon_bot/);
+  assert.match(said, /If beckon is already running, it may get your hello instead/);
+  assert.match(said, /A Telegram ID has digits only/);
+  assert.equal(io.asked[0], '  Talk to beckon in Slack or in Telegram?');
+  const raw = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
+  assert.deepEqual(raw.users, ['UTG42424242']);
+  assert.deepEqual(validateConfig(raw).errors, []);
 });
 
 test('a hello is a mention or a direct message from a person', () => {

@@ -8,6 +8,8 @@ import { PasskeyStore } from './passkeys.mjs';
 import { join } from 'node:path';
 import { beckonHome, homePaths, loadEnvFile, loadConfig, validateConfig } from './config.mjs';
 import { SlackApi, SocketClient } from './slack.mjs';
+import { TelegramChat } from './telegram.mjs';
+import { ChatRouter } from './chat.mjs';
 import { StateStore } from './state.mjs';
 import { startHookServer } from './hookserver.mjs';
 import { Beckon } from './daemon.mjs';
@@ -20,10 +22,14 @@ export async function start(env = process.env) {
   const paths = homePaths(beckonHome(env));
   loadEnvFile(paths.env, env);
   const config = loadConfig(paths.config);
-  const botToken = env.SLACK_BOT_TOKEN;
-  const appToken = env.SLACK_APP_TOKEN;
-  if (!botToken?.startsWith('xoxb-')) throw new Error(`SLACK_BOT_TOKEN (xoxb-...) is missing. Put it in ${paths.env}.`);
-  if (!appToken?.startsWith('xapp-')) throw new Error(`SLACK_APP_TOKEN (xapp-...) is missing. Put it in ${paths.env}.`);
+  // beckon talks through Slack, Telegram, or both. Slack needs its two tokens together.
+  const botToken = env.SLACK_BOT_TOKEN || '';
+  const appToken = env.SLACK_APP_TOKEN || '';
+  const telegramToken = env.TELEGRAM_BOT_TOKEN || '';
+  const withSlack = !!(botToken || appToken);
+  if (!withSlack && !telegramToken) throw new Error(`No Slack or Telegram token yet. Run "beckon init", or put the tokens in ${paths.env}.`);
+  if (withSlack && !botToken.startsWith('xoxb-')) throw new Error(`SLACK_BOT_TOKEN (xoxb-...) is missing. Put it in ${paths.env}.`);
+  if (withSlack && !appToken.startsWith('xapp-')) throw new Error(`SLACK_APP_TOKEN (xapp-...) is missing. Put it in ${paths.env}.`);
   mkdirSync(paths.worktrees, { recursive: true });
   if (env.BECKON_CAFFEINATE === '1' && process.platform === 'darwin') {
     spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore', detached: true }).unref();
@@ -31,7 +37,8 @@ export async function start(env = process.env) {
 
   const secretSetup = startSecrets(config.secretRelay, env, paths.home);
 
-  const slack = new SlackApi(botToken);
+  const telegram = telegramToken ? new TelegramChat(telegramToken, { log, stateFile: join(paths.home, 'telegram.json') }) : null;
+  const slack = new ChatRouter({ slack: withSlack ? new SlackApi(botToken) : null, telegram });
   const state = new StateStore(paths.state);
   const beckon = new Beckon({
     config,
@@ -50,16 +57,19 @@ export async function start(env = process.env) {
   const hook = await startHookServer((body) => beckon.onHook(body), { log });
   await beckon.start({ hook });
 
-  const socket = new SocketClient(appToken, { log });
+  const socket = withSlack ? new SocketClient(appToken, { log }) : null;
   const safely = (label, fn) => (arg) => {
     Promise.resolve()
       .then(() => fn(arg))
       .catch((e) => log(`${label} failed: ${e.stack ?? e.message}`));
   };
-  socket.on('event', safely('Event', (ev) => beckon.handleEvent(ev)));
-  socket.on('interactive', safely('Button', (p) => beckon.handleInteractive(p)));
-  socket.on('ready', () => log('Listening for Slack messages'));
-  await socket.start();
+  for (const [source, name] of [[socket, 'Slack'], [telegram, 'Telegram']]) {
+    if (!source) continue;
+    source.on('event', safely('Event', (ev) => beckon.handleEvent(ev)));
+    source.on('interactive', safely('Button', (p) => beckon.handleInteractive(p)));
+    source.on('ready', () => log(`Listening for ${name} messages`));
+    await source.start();
+  }
   watchConfig(paths.config, beckon);
 
   let stopping = false;
@@ -74,7 +84,8 @@ export async function start(env = process.env) {
     await beckon.shutdownGracefully(graceMs);
     secretSetup?.broker.cancelAll('beckon is shutting down');
     secretSetup?.relay.stop();
-    socket.stop();
+    socket?.stop();
+    await telegram?.stop();
     await hook.close();
     process.exit(0);
   };
