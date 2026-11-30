@@ -79,6 +79,8 @@ Mention `@beckon` with a task. It starts Claude Code in a fresh git worktree of 
 | Mention `@beckon status` | Lists what is running and queued, per project |
 | Mention `@beckon help` | Lists the commands, the projects and their channels |
 
+**Who can give it work.** Anyone in a channel beckon is in can mention it there and reply in its threads: you chose who is in the room when you invited beckon. The people in `users` are its owners. Only they approve risky steps and press the other buttons, enter secrets, change the settings and use a DM. So a teammate can ask for a fix or a report, and the deploy still waits for an owner. A person from another workspace in a shared channel cannot give work. Someone beckon does not take work from gets one line saying who can. Set `"openChannels": false` to take work from `users` only.
+
 Each task runs in its own worktree under `~/.beckon/worktrees`, created from the latest remote copy of the base branch on a detached HEAD. Claude creates a branch with your repository's naming conventions, so several tasks on one repository never collide. A worktree that has been idle for `keepDays` is removed, but only if that loses nothing: uncommitted changes and commits that are not on any branch keep it alive.
 
 **Cleaning up.** A run stops what it started before it finishes: dev servers and other background processes, ports, Docker containers, iOS simulators and Android emulators. beckon notes what is running when the run starts using tools, and compares it when Claude is about to finish. Anything new is sent back to Claude with the command that stops it (twice at most, and not while subagents or background commands still work). Claude keeps one running only if you asked, and says so. When the run ends, beckon stops the processes still left in the run's worktree itself. The card shows what it stopped, and anything else still running. Processes left in a worktree are also stopped when the worktree is removed after `keepDays`.
@@ -353,7 +355,8 @@ Limits:
 
 ```jsonc
 {
-  "users": ["U0123ABCD"],                 // who may give tasks and press buttons
+  "users": ["U0123ABCD"],                 // the owners: they approve, press buttons and change settings
+  "openChannels": true,                   // anyone in a channel beckon is in may give it work; false: users only
   "projects": {
     "myapp": {
       "path": "~/code/myapp",
@@ -465,7 +468,7 @@ Every API call needs the token in `~/.beckon/ui-token`. The menu bar app serves 
 
 ## Security notes
 
-- **Only listed members.** Anyone not in `users` is ignored, and only listed members can press the buttons. A Slack message is still an instruction to an agent with your access, so keep beckon's channels to people you trust.
+- **Who it listens to.** Only the people in `users` approve risky steps, press the buttons, enter secrets and change the settings. Anyone in a channel beckon is in can give it work there. A Slack message is an instruction to an agent with your access: what needs no approval (reading the code and the data the project can reach, editing in a worktree) runs for whoever asks. Claude is told not to show a secret to someone who is not an owner, but that is an instruction, not a lock. So invite beckon only into channels whose members you trust, or set `"openChannels": false`.
 - **Secrets.** Passwords and one-time codes go end to end from your phone to the field through the [secret handoff](#passwords-codes-and-other-secrets-optional), never through Claude or Slack. API keys and other values a command needs go end to end to that one command, [used once and wiped](#secrets-for-a-command). Screen control refuses to type into password fields.
 - **Files sent to Slack.** `beckon-attach` uploads only images, videos and PDFs, told apart by their first bytes, and only into the thread of the run that sent them.
 - **Approval guards.** The approval hook fails closed. If the beckon process is unreachable, the action is denied.

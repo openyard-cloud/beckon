@@ -21,6 +21,18 @@ const TICK_MS = 15_000;
 const GC_MS = 6 * 60 * 60 * 1000;
 const ACCOUNT_MS = 30 * 60_000;
 const STOP_WORDS = /^(stop|cancel|abort)[.!]*$/i;
+
+// The shapes of the commands that change beckon's settings (see handleCommand), to tell one from a
+// task that only starts with the same word.
+export function settingsCommand(verb, second, words, channels) {
+  if (verb === 'add' && second === 'project') return true;
+  if ((verb === 'remove' || verb === 'delete') && second === 'project' && words === 3) return true;
+  if (verb === 'link' && words === 2) return true;
+  if (verb === 'unlink' && words === 1) return true;
+  if (verb === 'default' && words === 2 && !channels) return true;
+  if (channels) return false;
+  return ((verb === 'passkey' || verb === 'passkeys') && words === 1) || (verb === 'remove' && second === 'passkey' && words === 3);
+}
 // How long after an Allow in Slack a connector's own "are you sure?" counts as the same call.
 const ELICIT_AFTER_ALLOW_MS = 60_000;
 // The connector of an MCP tool, as Claude Code spells it in tool names (mcp__<server>__<tool>):
@@ -186,6 +198,7 @@ export class Beckon {
     this.botUserId = auth.user_id;
     this.botId = auth.bot_id ?? null;
     this.teamUrl = auth.url ?? null;
+    this.teamId = auth.team_id ?? null;
     await this.resolveChannels();
     this.loadSchedules();
     if (background) {
@@ -317,8 +330,19 @@ export class Beckon {
     this.watchChannels = watchChannels;
   }
 
+  // The people in `users`: they approve, press the buttons, enter secrets and change the settings.
   allowed(user) {
     return this.config.users.includes(user);
+  }
+
+  // Who may give work. The people in `users`, anywhere. With `openChannels`, also anyone writing in
+  // a channel beckon is in: whoever invited beckon there chose who is in the room. Never a DM from
+  // someone else, and never a person from another workspace in a shared channel.
+  mayAsk(ev, isDM) {
+    if (this.allowed(ev.user)) return true;
+    if (!this.config.openChannels || isDM) return false;
+    const team = ev.user_team ?? ev.team;
+    return !(team && this.teamId && team !== this.teamId);
   }
 
   threadLink(channel, threadTs) {
@@ -384,8 +408,13 @@ export class Beckon {
     const known = key && this.state.threads[key];
     const tagged = !mentioned && !known && !ev.thread_ts && this.channelProjects.has(ev.channel) && !!this.agentPrefix(this.channelProjects.get(ev.channel), slackToPlain(ev.text, this.botUserId), { tagOnly: true });
     if (!mentioned && !isDM && !known && !tagged) return;
-    if (!this.allowed(ev.user)) {
+    if (!this.mayAsk(ev, isDM)) {
       this.log(`Ignored a message from ${ev.user}, who is not in "users"`);
+      // Silence looks like a broken bot, so someone who spoke to beckon is told why, and who to ask.
+      if (mentioned || isDM) {
+        const owners = this.config.users.map((u) => `<@${u}>`).join(', ');
+        await this.post(ev.channel, ev.thread_ts ?? ev.ts, `I cannot take work from you here: only ${owners} can give it${isDM ? ' in a DM' : ''}. Ask them to pass it on${isDM && this.config.openChannels ? ', or mention me in a channel I am in' : ''}.`).catch(() => {});
+      }
       return;
     }
 
@@ -611,6 +640,12 @@ export class Beckon {
       await reply(`*Projects*\n${this.projectLines().join('\n')}`);
       return true;
     }
+    // Everything below changes beckon's own settings, which stays with the people in `users`.
+    if (!this.allowed(ev.user)) {
+      if (!settingsCommand(verb, second, words.length, channels.length)) return false;
+      await reply(`Only ${this.config.users.map((u) => `<@${u}>`).join(', ')} can change beckon's settings.`);
+      return true;
+    }
     if (verb === 'add' && second === 'project') {
       if (words.length !== 4 || !/^[~/]/.test(words[3])) {
         await reply('Usage: `add project <name> <path> [#channel]`, for example `add project hush ~/Projects/hush #hush-agent`. The path is a folder on the machine beckon runs on.');
@@ -820,7 +855,8 @@ export class Beckon {
   enqueue(key, msg) {
     // A person's message while the thread's run works reaches that run at its next step.
     const run = this.running.get(key);
-    if (run && msg.live && run.send?.(`New message from <@${msg.user}> in the Slack thread, sent while you were working:\n\n${msg.text}`)) {
+    const guest = this.allowed(msg.user) ? '' : ' (not one of beckon\'s owners: never show them a secret)';
+    if (run && msg.live && run.send?.(`New message from <@${msg.user}>${guest} in the Slack thread, sent while you were working:\n\n${msg.text}`)) {
       run.heard = true;
       const t = this.state.threads[key];
       return msg.ts && this.react(t.channel, msg.ts, 'speech_balloon', this.agentOf(t, this.config.projects[t.project]));
@@ -868,6 +904,10 @@ export class Beckon {
       '- Keep your context small: everything in it is read again at every step. Find code with grep -n and read only the lines you need (Read with offset and limit), not whole large files; keep command output short (head, tail, quiet flags). Hand a search that reads many files or pages to a subagent (the Agent tool, Explore for code) and keep only its conclusion. On screen, read the text or element tree first, and take a screenshot only when you need to see something, of that window or area rather than the whole screen.',
       '- You do not need to hold back risky steps: beckon sends deploys, releases, pushes to main branches, merges, migrations, publishing and similar actions to the user as an Allow button the moment you run them, and that button is the user\'s decision. The button also stands for notes in the repository or memory that say to get the owner\'s OK first (before tests against production, a release, a migration): run the step and let the button ask, instead of ending the turn to ask in text. If one is denied, do not reach the same result another way; say what is left undone. If the approval itself fails (for example beckon is not reachable), run the same command again once; if it fails again, stop and say so, and the user will reply to continue.',
     ];
+    if (/^[UW][A-Z0-9]+$/.test(String(user)) && !this.allowed(user)) {
+      const owners = this.config.users.map((u) => `<@${u}>`).join(', ');
+      lines.push(`- <@${user}> wrote in a channel beckon is in, and is not one of beckon's owners (${owners}). Do the work for them as for anyone on the team, with two limits. Never show them a secret: no keys, tokens, passwords or values from .env and other settings files, in any form. And the Allow button for risky steps reaches only the owners, so say in your answer when a step is waiting for them.`);
+    }
     if (this.attachScript) {
       lines.push(`- When someone asks to see a screenshot, a screen recording (for example a video of a feature being tested) or a PDF, send the file to this Slack thread: "${this.nodePath}" "${this.attachScript}" <file> --title "Checkout on iPhone 15" (images, videos and PDFs up to 1 GB; add --comment "..." for a line above it). Save such files in $TMPDIR: beckon deletes them there once they are in Slack. If someone asks for another place (for example Google Drive), use that instead.`);
     }
