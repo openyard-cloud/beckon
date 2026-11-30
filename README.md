@@ -115,6 +115,14 @@ beckon-attach $TMPDIR/checkout.mp4 --title "Checkout on iPhone 15" --comment "Pa
 
 Only images, videos and PDFs go (up to 1 GB), checked by their content rather than their name, so a settings or key file cannot be sent by renaming it. A file in a temporary folder is deleted once it is in Slack. In a team, the lead hands the command to the member doing the recording. This needs the `files:write` scope: apps made from an older manifest add it under *OAuth & Permissions > Bot Token Scopes* and reinstall the app. Until then Claude says the file could not be sent. Ask for another place ("upload to Google Drive") and it goes there instead.
 
+**Pages people can open (artifacts).** With `"artifacts": true` in the config, Claude can publish an HTML page to claude.ai with its Artifact tool and post the link: a report with charts, a dashboard, a prototype people can click through.
+
+- The page is private to the Claude account on the machine until its owner shares it from claude.ai.
+- Claude Code keeps the Artifact tool off when it runs without a terminal, which is how beckon runs it. beckon turns it on for its runs with Claude Code's `CLAUDE_CODE_ARTIFACT` switch. Claude Code's documentation does not list that switch, so a later version of Claude Code may change it; if artifacts stop working after an update, look there first.
+- Publishing waits for your Allow button in the default and `acceptEdits` permission modes. In `auto` mode Claude Code's own check decides, and it publishes when the request asked for a page.
+- An agent whose file lists its `tools` needs `Artifact` in that list. Members a lead starts as subagents cannot publish; the lead publishes the file they made.
+- It needs a claude.ai login on the machine (a Pro, Max, Team or Enterprise plan), not an API key.
+
 ### Telegram
 
 beckon works in Telegram the way it does in Slack, with one token and no app to set up.
@@ -406,6 +414,7 @@ Limits:
 {
   "users": ["U0123ABCD"],                 // the owners: they approve, press buttons and change settings (Telegram: "UTG123456789")
   "openChannels": true,                   // anyone in a channel beckon is in may give it work; false: users only
+  "artifacts": false,                     // true: Claude can publish pages to claude.ai (see "Pages people can open")
   "projects": {
     "myapp": {
       "path": "~/code/myapp",
