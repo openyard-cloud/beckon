@@ -218,8 +218,12 @@ export function validateConfig(raw) {
     return v;
   };
 
+  if (raw.openChannels !== undefined && typeof raw.openChannels !== 'boolean') errors.push('openChannels: true or false');
+
   const config = {
     users: isStringArray(users) ? users : [],
+    // Anyone in a channel beckon is in may give it work there; false keeps that to `users`.
+    openChannels: raw.openChannels !== false,
     projects,
     defaultProject: raw.defaultProject ?? (Object.keys(projects).length === 1 ? Object.keys(projects)[0] : null),
     schedules,

@@ -120,14 +120,104 @@ test('an approval button from a run that no longer exists says so instead of doi
   assert.deepEqual(update.body.blocks, [], 'its buttons are removed');
 });
 
-test('ignores strangers, bots and messages not meant for beckon', async () => {
-  const { beckon, claudeRuns, done, close } = await setup();
-  await beckon.handleEvent(mention('hi', { user: 'U999' }));
+test('ignores bots and messages not meant for beckon', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup();
   await beckon.handleEvent(msg({ text: 'just chatting' }));
+  await beckon.handleEvent(msg({ text: 'just chatting', user: 'U999' }));
   await beckon.handleEvent(mention('hi', { bot_id: 'B1', user: 'U1' }));
   await beckon.handleEvent(mention('hi', { subtype: 'message_changed' }));
   await done();
   assert.equal(claudeRuns().length, 0);
+  assert.equal(slack.posts().length, 0, 'and it says nothing');
+  await close();
+});
+
+test('anyone in a channel beckon is in can give it work, and the buttons stay with users', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup();
+  await beckon.handleEvent(mention('RUN:npx vercel --prod', { user: 'U999' }));
+  await waitFor(() => approvalId(slack));
+  const ask = slack.posts().find((p) => p.text?.startsWith('Approval needed'));
+  assert.match(ask.blocks[0].text.text, /<@U1> approval needed/, 'the approval goes to the people in users');
+
+  await beckon.handleInteractive(click('beckon_allow', approvalId(slack), 'U999'));
+  assert.equal(slack.find('chat.postEphemeral').length, 1);
+  assert.equal(beckon.approvals.size, 1, 'the person who asked cannot approve their own task');
+
+  await beckon.handleInteractive(click('beckon_allow', approvalId(slack)));
+  await done();
+  const [run] = claudeRuns();
+  const prompt = run.argv[run.argv.indexOf('--append-system-prompt') + 1];
+  assert.match(prompt, /from <@U999>/);
+  assert.match(prompt, /<@U999> wrote in a channel beckon is in, and is not one of beckon's owners \(<@U1>\)/);
+  assert.match(prompt, /Never show them a secret/);
+  await close();
+});
+
+test('a task from someone in users carries no note about owners', async () => {
+  const { beckon, claudeRuns, done, close } = await setup();
+  await beckon.handleEvent(mention('hi'));
+  await done();
+  const [run] = claudeRuns();
+  assert.doesNotMatch(run.argv[run.argv.indexOf('--append-system-prompt') + 1], /not one of beckon's owners/);
+  await close();
+});
+
+test('someone not in users cannot use a DM, and is told who can give work', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup();
+  await beckon.handleEvent(msg({ channel: 'D999', channel_type: 'im', user: 'U999', text: 'fix the build' }));
+  await done();
+  assert.equal(claudeRuns().length, 0);
+  const [refusal] = slack.posts();
+  assert.equal(refusal.channel, 'D999');
+  assert.match(refusal.text, /only <@U1> can give it in a DM\. Ask them to pass it on, or mention me in a channel I am in\./);
+  await close();
+});
+
+test('a person from another workspace in a shared channel cannot give work', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup();
+  beckon.teamId = 'T1';
+  await beckon.handleEvent(mention('hi', { user: 'U999', user_team: 'T2', team: 'T1' }));
+  await done();
+  assert.equal(claudeRuns().length, 0);
+  assert.match(slack.posts()[0].text, /only <@U1> can give it\. Ask them to pass it on\./);
+
+  await beckon.handleEvent(mention('hi', { user: 'U998', team: 'T1' }));
+  await done();
+  assert.equal(claudeRuns().length, 1, 'a member of this workspace can');
+  await close();
+});
+
+test('with openChannels off, only users give work; a stranger who mentions beckon is told so', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup({ config: { openChannels: false } });
+  await beckon.handleEvent(mention('hi', { user: 'U999' }));
+  await done();
+  assert.equal(claudeRuns().length, 0);
+  assert.equal(slack.posts().length, 1);
+  assert.match(slack.posts()[0].text, /I cannot take work from you here: only <@U1> can give it\./);
+
+  await beckon.handleEvent(mention('hi'));
+  await done();
+  assert.equal(claudeRuns().length, 1);
+  await close();
+});
+
+test('only users change beckon\'s settings; a task that starts like a command still runs', async () => {
+  const { beckon, slack, claudeRuns, done, close, configFile } = await setup({ withFile: true });
+  const before = readFileSync(configFile, 'utf8');
+  for (const text of ['link other', 'unlink', 'default other', 'add project x ~/x', 'remove project other', 'passkey']) {
+    await beckon.handleEvent(mention(text, { user: 'U999' }));
+  }
+  await done();
+  assert.equal(claudeRuns().length, 0);
+  assert.equal(slack.texts().filter((t) => t === 'Only <@U1> can change beckon\'s settings.').length, 6);
+  assert.equal(readFileSync(configFile, 'utf8'), before, 'the config file is untouched');
+
+  await beckon.handleEvent(mention('projects', { user: 'U999' }));
+  assert.ok(slack.texts().some((t) => t?.startsWith('*Projects*')), 'reading the project list is open');
+
+  await beckon.handleEvent(mention('link the PR to the issue', { user: 'U999' }));
+  await done();
+  assert.equal(claudeRuns().length, 1);
   await close();
 });
 
