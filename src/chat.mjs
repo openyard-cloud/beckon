@@ -1,6 +1,6 @@
 import { isTelegram } from './telegram.mjs';
 
-// beckon talks to "slack": an object with call(method, body) and upload(). With Telegram set up
+// beckon talks to "slack": an object with call(method, body), upload() and download(). With Telegram set up
 // too, this stands in that place and hands each call to the one the channel or person is in.
 
 // A mention of someone in Telegram means nothing in Slack: drop it from what Slack is sent.
@@ -39,5 +39,11 @@ export class ChatRouter {
 
   upload(args) {
     return this.where(args.channel).upload(args);
+  }
+
+  // Files people attach come from Slack: Telegram messages carry none that beckon reads.
+  download(url, opts) {
+    if (!this.slack) throw new Error('Slack is not set up in this beckon');
+    return this.slack.download(url, opts);
   }
 }

@@ -7,6 +7,7 @@ import { validateConfig } from '../src/config.mjs';
 import { StateStore } from '../src/state.mjs';
 import { startHookServer } from '../src/hookserver.mjs';
 import { ChatRouter } from '../src/chat.mjs';
+import { slackFiles } from '../src/images.mjs';
 import { TelegramChat, tgUser, tgChannel, chatIdOf, isTelegram, tsOf, idOfTs, mrkdwnToHtml, markdownToHtml, renderMessage, plainOf } from '../src/telegram.mjs';
 import { FakeSlack, FAKE_CLAUDE, HOOK_SCRIPT, tempDir, waitFor } from './helpers.mjs';
 
@@ -486,6 +487,11 @@ test('Slack and Telegram side by side: each call goes where its channel is', asy
   assert.deepEqual(api.sent().map((p) => [p.chat_id, p.text]), [[42, '<a href="tg://user?id=42">you</a> approval needed'], [42, 'a private link']]);
   await router.upload({ channel: 'CPROJ', path: '/x', filename: 'x.png' });
   assert.equal(slack.find('upload').length, 1);
+  // Images people attach are downloaded from Slack through the router too.
+  slack.files = { 'https://files/a.png': { type: 'image/png', bytes: Buffer.from('a') } };
+  assert.equal((await router.download('https://files/a.png')).type, 'image/png');
+  const { images } = await slackFiles(router, [{ name: 'a.png', mimetype: 'image/png', size: 1, original_w: 10, original_h: 10, url_private_download: 'https://files/a.png' }]);
+  assert.equal(images.length, 1, 'the daemon sees a router that can download');
 
   const alone = new ChatRouter({ telegram: tg });
   assert.equal((await alone.call('auth.test')).user_id, 'UTG999');
