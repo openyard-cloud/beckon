@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>beckon: give Claude Code work from Slack or Telegram</title>
+<meta name="description" content="beckon runs Claude Code on your own machine, with your own Claude plan. Send a task from Slack or Telegram, watch the steps, and press Allow before anything risky. Free and open source.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f0a530">
+<link rel="canonical" href="https://beckon.openyard.cloud/">
+<meta property="og:title" content="beckon">
+<meta property="og:description" content="Give Claude Code work from Slack or Telegram, on your own machine and your own Claude plan.">
+<meta property="og:image" content="https://beckon.openyard.cloud/hero.webp">
+<meta property="og:url" content="https://beckon.openyard.cloud/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+  /* One file, no outside requests. Colours come from the logo: amber tile, slate letter, cream eyes.
+     Both languages are in the page; html[lang] picks the one that shows, so it works without
+     JavaScript (English) and the toggle only flips that attribute. */
+  :root {
+    --bg: #faf6ee;
+    --surface: #ffffff;
+    --ink: #1c2530;
+    --mute: #55606d;
+    --line: #e6dece;
+    --accent: #f0a530;
+    --on-accent: #1c2530;
+    --link: #8a5300;
+    --code-bg: #1c2530;
+    --code-ink: #f6efe0;
+    --code-mute: #9aa5b1;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141a22;
+      --surface: #1c2530;
+      --ink: #f1ece0;
+      --mute: #9aa5b1;
+      --line: #2e3a48;
+      --link: #f8c15a;
+      --code-bg: #0e1319;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 400 17px/1.6 var(--sans); }
+  html[lang="en"] [data-l="vi"], html[lang="vi"] [data-l="en"] { display: none !important; }
+  a { color: var(--link); text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  code, pre { font-family: var(--mono); }
+  code { font-size: .92em; background: color-mix(in srgb, var(--accent) 18%, transparent); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+  h1, h2, h3 { line-height: 1.2; margin: 0; text-wrap: balance; }
+  h1 { font-size: clamp(34px, 6vw, 56px); font-weight: 800; letter-spacing: -.02em; }
+  h2 { font-size: clamp(24px, 3.4vw, 32px); font-weight: 750; letter-spacing: -.01em; margin-bottom: 20px; }
+  h3 { font-size: 18px; font-weight: 700; }
+  p { margin: 0 0 12px; }
+  section { padding: 44px 0; border-top: 1px solid var(--line); }
+
+  header.top { display: flex; align-items: center; gap: 16px; padding: 16px 0; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; color: var(--ink); text-decoration: none; margin-right: auto; }
+  .brand img { width: 34px; height: 34px; border-radius: 8px; display: block; }
+  nav.links { display: flex; gap: 18px; font-size: 15px; }
+  nav.links a { color: var(--ink); text-decoration: none; }
+  nav.links a:hover { text-decoration: underline; }
+  @media (max-width: 640px) { nav.links .opt { display: none; } }
+  .lang { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .lang button { font: 600 13px/1 var(--sans); padding: 8px 10px; border: 0; background: transparent; color: var(--mute); cursor: pointer; }
+  .lang button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+
+  .hero { display: grid; gap: 36px; padding: 36px 0 52px; align-items: center; grid-template-columns: minmax(0, 1fr); }
+  @media (min-width: 940px) { .hero { grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); } }
+  .hero > * { min-width: 0; }
+  .lede { font-size: 19px; color: var(--mute); margin: 16px 0 24px; max-width: 34em; }
+  .tag { font: 600 13px/1 var(--mono); color: var(--mute); margin-bottom: 14px; }
+  .cmd { background: var(--code-bg); color: var(--code-ink); border-radius: 12px; padding: 14px 14px 14px 18px; display: flex; gap: 12px; align-items: center; border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); }
+  .cmd pre { margin: 0; flex: 1; min-width: 0; font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cmd pre::before { content: "$ "; color: var(--accent); }
+  .copy { flex: none; font: 700 13px/1 var(--sans); padding: 10px 12px; border-radius: 8px; border: 0; background: var(--accent); color: var(--on-accent); cursor: pointer; }
+  .copy:hover { filter: brightness(1.06); }
+  .after { font-size: 15px; color: var(--mute); margin-top: 12px; }
+  .next { margin-top: 18px; padding-left: 14px; border-left: 3px solid var(--accent); }
+  .shot { border-radius: 14px; overflow: hidden; border: 1px solid var(--line); background: var(--surface); box-shadow: 0 18px 40px -24px rgba(0, 0, 0, .45); }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  .cards { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); list-style: none; margin: 0; padding: 0; }
+  @media (min-width: 760px) { .cards.three { grid-template-columns: repeat(3, minmax(0, 1fr)); } .cards.two { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .cards li { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; min-width: 0; }
+  .cards h3 { margin-bottom: 6px; }
+  .cards p { color: var(--mute); font-size: 16px; margin: 0; }
+  .cards.two h3::before { content: ""; display: inline-block; width: 10px; height: 10px; background: var(--accent); border-radius: 2px; margin-right: 10px; }
+
+  .guides { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+  @media (min-width: 900px) { .guides { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .guide { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 22px; min-width: 0; scroll-margin-top: 16px; }
+  .guide h3 { font-size: 21px; margin-bottom: 4px; }
+  .guide .sub { color: var(--mute); font-size: 15px; margin-bottom: 16px; }
+  ol.steps { list-style: none; counter-reset: s; margin: 0; padding: 0; }
+  ol.steps li { counter-increment: s; position: relative; padding: 0 0 16px 44px; font-size: 16px; }
+  ol.steps li:last-child { padding-bottom: 0; }
+  ol.steps li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 30px; height: 30px; border-radius: 50%; background: var(--accent); color: var(--on-accent); font: 700 15px/30px var(--sans); text-align: center; }
+  .note { font-size: 15px; color: var(--mute); margin: 0 0 22px; max-width: 46em; }
+
+  dl.cmds { margin: 0; display: grid; gap: 10px; }
+  dl.cmds > div { display: grid; gap: 4px 20px; grid-template-columns: minmax(0, 1fr); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
+  @media (min-width: 700px) { dl.cmds > div { grid-template-columns: 290px minmax(0, 1fr); align-items: baseline; } }
+  dl.cmds dt { font: 600 15px/1.5 var(--mono); overflow-wrap: anywhere; }
+  dl.cmds dd { margin: 0; color: var(--mute); font-size: 16px; }
+
+  footer { border-top: 1px solid var(--line); padding: 26px 0 40px; color: var(--mute); font-size: 15px; display: flex; flex-wrap: wrap; gap: 8px 18px; }
+  footer a { color: var(--mute); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="#top"><img src="logo.svg" alt="" width="34" height="34">beckon</a>
+    <nav class="links" aria-label="Sections">
+      <a class="opt" href="#slack">Slack</a>
+      <a class="opt" href="#telegram">Telegram</a>
+      <a href="https://github.com/openyard-cloud/beckon">GitHub</a>
+    </nav>
+    <div class="lang" role="group" aria-label="Language">
+      <button type="button" data-set="en" aria-pressed="true">EN</button>
+      <button type="button" data-set="vi" aria-pressed="false">VI</button>
+    </div>
+  </header>
+
+  <main id="top">
+    <div class="hero">
+      <div>
+        <p class="tag">v{{VERSION}} · <span data-l="en">free and open source</span><span data-l="vi">miễn phí, mã nguồn mở</span></p>
+        <h1><span data-l="en">Give Claude Code work from Slack or Telegram.</span><span data-l="vi">Giao việc cho Claude Code từ Slack hoặc Telegram.</span></h1>
+        <p class="lede">
+          <span data-l="en">beckon runs Claude Code on your own machine, with your own Claude plan. You send a task in chat. It does the work, shows its steps, and waits for you before anything risky.</span>
+          <span data-l="vi">beckon chạy Claude Code trên máy của bạn, bằng gói Claude của bạn. Bạn gửi việc qua chat. Nó làm, cho bạn xem từng bước, và chờ bạn duyệt trước mọi bước rủi ro.</span>
+        </p>
+        <div class="cmd">
+          <pre id="install">curl -fsSL https://beckon.openyard.cloud/install.sh | sh</pre>
+          <button class="copy" type="button" data-copy="install" data-en="Copy" data-vi="Chép" data-done-en="Copied" data-done-vi="Đã chép">Copy</button>
+        </div>
+        <p class="after">
+          <span data-l="en">macOS and Linux. No sudo. It puts beckon in <code>~/.beckon/app</code> and adds Node.js 22 there if yours is missing or older. You can <a href="install.sh">read the script</a> first.</span>
+          <span data-l="vi">macOS và Linux. Không cần sudo. Lệnh này đặt beckon vào <code>~/.beckon/app</code> và thêm Node.js 22 vào đó nếu máy bạn chưa có hoặc bản cũ hơn. Bạn có thể <a href="install.sh">đọc script</a> trước.</span>
+        </p>
+        <p class="next">
+          <span data-l="en"><b>What happens next:</b> <code>beckon init</code> asks whether you use Slack or Telegram and walks you through it in about five minutes.</span>
+          <span data-l="vi"><b>Bước tiếp theo:</b> <code>beckon init</code> hỏi bạn dùng Slack hay Telegram rồi dẫn bạn làm từng bước, mất khoảng năm phút.</span>
+        </p>
+      </div>
+      <div class="shot">
+        <img src="hero.webp" width="1600" height="1000" alt="beckon in a Slack channel: a task, the live list of steps, a one-line summary, and an Allow button before a production deploy">
+      </div>
+    </div>
+
+    <section aria-labelledby="need-h">
+      <h2 id="need-h"><span data-l="en">What you need</span><span data-l="vi">Bạn cần gì</span></h2>
+      <ul class="cards three">
+        <li>
+          <h3><span data-l="en">A machine that stays on</span><span data-l="vi">Một máy luôn bật</span></h3>
+          <p><span data-l="en">A Mac or a Linux machine. beckon and Claude Code run there, also when you are away.</span><span data-l="vi">Máy Mac hoặc Linux. beckon và Claude Code chạy trên máy đó, kể cả khi bạn đi vắng.</span></p>
+        </li>
+        <li>
+          <h3><span data-l="en">A Claude plan</span><span data-l="vi">Một gói Claude</span></h3>
+          <p><span data-l="en"><a href="https://code.claude.com/docs">Claude Code</a> installed and logged in on that machine. beckon uses your plan, not an API key.</span><span data-l="vi"><a href="https://code.claude.com/docs">Claude Code</a> đã cài và đã đăng nhập trên máy đó. beckon dùng gói của bạn, không dùng API key.</span></p>
+        </li>
+        <li>
+          <h3><span data-l="en">Slack or Telegram</span><span data-l="vi">Slack hoặc Telegram</span></h3>
+          <p><span data-l="en">In Slack, a workspace where you can create an app. In Telegram, only your account.</span><span data-l="vi">Với Slack, một workspace mà bạn được tạo app. Với Telegram, chỉ cần tài khoản của bạn.</span></p>
+        </li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="does-h">
+      <h2 id="does-h"><span data-l="en">What it does</span><span data-l="vi">beckon làm gì</span></h2>
+      <ul class="cards two">
+        <li>
+          <h3><span data-l="en">Your machine, your Claude plan</span><span data-l="vi">Máy của bạn, gói Claude của bạn</span></h3>
+          <p><span data-l="en">Claude Code runs where your repositories, tools and logins already are. beckon starts the official <code>claude</code> command, logged in with your plan.</span><span data-l="vi">Claude Code chạy ngay nơi có sẵn repo, công cụ và các tài khoản bạn đã đăng nhập. beckon gọi lệnh <code>claude</code> chính chủ, đăng nhập bằng gói của bạn.</span></p>
+        </li>
+        <li>
+          <h3><span data-l="en">One thread per task</span><span data-l="vi">Mỗi việc một thread</span></h3>
+          <p><span data-l="en">Each task gets its own git worktree and Claude session. The steps show live in the thread. The answer starts with a one-line summary.</span><span data-l="vi">Mỗi việc có git worktree và phiên Claude riêng. Các bước hiện trực tiếp trong thread. Câu trả lời mở đầu bằng một dòng tóm tắt.</span></p>
+        </li>
+        <li>
+          <h3><span data-l="en">Risky actions wait for you</span><span data-l="vi">Bước rủi ro chờ bạn duyệt</span></h3>
+          <p><span data-l="en">A deploy, a push to main, a merge, a migration or a release waits until you press Allow. If nobody answers, it is not done.</span><span data-l="vi">Deploy, push lên main, merge, migration hay phát hành đều chờ bạn bấm Allow. Không ai trả lời thì bước đó không chạy.</span></p>
+        </li>
+        <li>
+          <h3><span data-l="en">No public URL</span><span data-l="vi">Không cần URL công khai</span></h3>
+          <p><span data-l="en">beckon connects out to Slack or Telegram. It works on a laptop or a home server behind a router, with no port to open.</span><span data-l="vi">beckon tự kết nối ra Slack hoặc Telegram. Nó chạy được trên laptop hay máy ở nhà sau router, không phải mở port nào.</span></p>
+        </li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="guides-h">
+      <h2 id="guides-h"><span data-l="en">Create your agent</span><span data-l="vi">Tạo agent của bạn</span></h2>
+      <p class="note">
+        <span data-l="en">Your agent is a Slack app or a Telegram bot that passes your messages to beckon on your machine. Pick one. Both guides start after the install command above.</span>
+        <span data-l="vi">Agent của bạn là một Slack app hoặc một Telegram bot, chuyển tin nhắn của bạn tới beckon trên máy bạn. Chọn một trong hai. Cả hai hướng dẫn đều bắt đầu sau lệnh cài ở trên.</span>
+      </p>
+      <div class="guides">
+        <article class="guide" id="slack" aria-labelledby="slack-h">
+          <h3 id="slack-h"><span data-l="en">Create your agent with Slack</span><span data-l="vi">Tạo agent với Slack</span></h3>
+          <p class="sub"><span data-l="en">For a team: each project gets a channel.</span><span data-l="vi">Hợp với nhóm: mỗi dự án một kênh.</span></p>
+          <ol class="steps">
+            <li>
+              <span data-l="en">In a terminal, go to a repository you want beckon to work on. Run <code>beckon init</code> and choose Slack.</span>
+              <span data-l="vi">Trong terminal, vào một repo bạn muốn beckon làm việc. Chạy <code>beckon init</code> và chọn Slack.</span>
+            </li>
+            <li>
+              <span data-l="en">Slack's page for a new app opens, with beckon's settings filled in. Press Create, then Install.</span>
+              <span data-l="vi">Trang tạo app của Slack mở ra, đã điền sẵn cấu hình của beckon. Bấm Create, rồi Install.</span>
+            </li>
+            <li>
+              <span data-l="en">Paste the two tokens it asks for. Each one is checked with Slack and saved in <code>~/.beckon/env</code>, which only you can read. They are not shown while you paste.</span>
+              <span data-l="vi">Dán hai token mà nó hỏi. Mỗi token được kiểm tra với Slack rồi lưu vào <code>~/.beckon/env</code>, chỉ bạn đọc được. Token không hiện ra khi bạn dán.</span>
+            </li>
+            <li>
+              <span data-l="en">Pick the first project: the repository you are in, by default, and a name for it.</span>
+              <span data-l="vi">Chọn dự án đầu tiên: mặc định là repo bạn đang đứng, kèm một cái tên.</span>
+            </li>
+            <li>
+              <span data-l="en">In Slack, send <code>@beckon hello</code> in the channel for that project. Slack offers to invite beckon. beckon learns who you are and which channel it is, and answers in the thread.</span>
+              <span data-l="vi">Trong Slack, gửi <code>@beckon hello</code> vào kênh của dự án đó. Slack sẽ hỏi có mời beckon vào không. beckon biết bạn là ai, đó là kênh nào, và trả lời trong thread.</span>
+            </li>
+            <li>
+              <span data-l="en">Give it work: mention <code>@beckon</code> with a task. Reply in the thread to continue. Risky steps show Allow and Deny buttons.</span>
+              <span data-l="vi">Giao việc: nhắc <code>@beckon</code> kèm việc cần làm. Trả lời trong thread để làm tiếp. Bước rủi ro hiện hai nút Allow và Deny.</span>
+            </li>
+          </ol>
+        </article>
+
+        <article class="guide" id="telegram" aria-labelledby="telegram-h">
+          <h3 id="telegram-h"><span data-l="en">Create your agent with Telegram</span><span data-l="vi">Tạo agent với Telegram</span></h3>
+          <p class="sub"><span data-l="en">The quickest way: one token, from your phone.</span><span data-l="vi">Cách nhanh nhất: một token, làm ngay trên điện thoại.</span></p>
+          <ol class="steps">
+            <li>
+              <span data-l="en">In Telegram, open <a href="https://t.me/BotFather">@BotFather</a> and send <code>/newbot</code>. Choose a name and a username that ends in <code>bot</code>. Copy the token it gives you.</span>
+              <span data-l="vi">Trong Telegram, mở <a href="https://t.me/BotFather">@BotFather</a> và gửi <code>/newbot</code>. Chọn tên và một username kết thúc bằng <code>bot</code>. Chép token mà nó đưa.</span>
+            </li>
+            <li>
+              <span data-l="en">Run <code>beckon init</code>, choose Telegram and paste the token. It is not shown while you paste.</span>
+              <span data-l="vi">Chạy <code>beckon init</code>, chọn Telegram và dán token. Token không hiện ra khi bạn dán.</span>
+            </li>
+            <li>
+              <span data-l="en">Open your new bot in Telegram, press Start and send <code>hello</code>. beckon learns that you are its owner and answers.</span>
+              <span data-l="vi">Mở bot mới của bạn trong Telegram, bấm Start và gửi <code>hello</code>. beckon ghi nhận bạn là chủ và trả lời.</span>
+            </li>
+            <li>
+              <span data-l="en">Give it work by messaging the bot. A message within an hour of the last one continues the same task. <code>/new</code> starts a fresh task. A reply to one of its messages continues that task.</span>
+              <span data-l="vi">Giao việc bằng cách nhắn cho bot. Tin nhắn trong vòng một giờ kể từ tin trước sẽ làm tiếp việc đó. <code>/new</code> bắt đầu việc mới. Trả lời một tin của bot thì làm tiếp đúng việc đó.</span>
+            </li>
+            <li>
+              <span data-l="en">In a group: add the bot, then mention it, like <code>@yourbot fix the signup form</code>. <code>@yourbot link myapp</code> ties the group to a project. Risky steps show Allow and Deny buttons under the message. Only owners can press them.</span>
+              <span data-l="vi">Trong nhóm: thêm bot vào, rồi nhắc tên nó, ví dụ <code>@yourbot fix the signup form</code>. <code>@yourbot link myapp</code> gắn nhóm với một dự án. Bước rủi ro hiện hai nút Allow và Deny dưới tin nhắn. Chỉ chủ mới bấm được.</span>
+            </li>
+          </ol>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="cmds-h">
+      <h2 id="cmds-h"><span data-l="en">Everyday commands</span><span data-l="vi">Lệnh dùng hằng ngày</span></h2>
+      <dl class="cmds">
+        <div>
+          <dt>beckon doctor</dt>
+          <dd><span data-l="en">Checks Node.js, Claude Code, git, the config and the tokens, and says what to fix.</span><span data-l="vi">Kiểm tra Node.js, Claude Code, git, file cấu hình và các token, rồi chỉ ra chỗ cần sửa.</span></dd>
+        </div>
+        <div>
+          <dt>beckon start</dt>
+          <dd><span data-l="en">Runs beckon in this terminal. Press Ctrl+C to stop it.</span><span data-l="vi">Chạy beckon ngay trong terminal này. Bấm Ctrl+C để dừng.</span></dd>
+        </div>
+        <div>
+          <dt>beckon service install</dt>
+          <dd><span data-l="en">Keeps beckon running in the background and starts it when you log in.</span><span data-l="vi">Giữ beckon chạy nền và tự bật khi bạn đăng nhập máy.</span></dd>
+        </div>
+        <div>
+          <dt>curl -fsSL …/install.sh | sh</dt>
+          <dd><span data-l="en">Update: run the install command again. Your settings stay. The background service restarts after running tasks finish.</span><span data-l="vi">Cập nhật: chạy lại lệnh cài. Cấu hình của bạn giữ nguyên. Dịch vụ chạy nền khởi động lại sau khi các việc đang chạy xong.</span></dd>
+        </div>
+      </dl>
+    </section>
+  </main>
+
+  <footer>
+    <span>beckon {{VERSION}} · MIT</span>
+    <a href="https://github.com/openyard-cloud/beckon">GitHub</a>
+    <a href="https://github.com/openyard-cloud/beckon#readme"><span data-l="en">Full documentation</span><span data-l="vi">Tài liệu đầy đủ</span></a>
+    <a href="https://openyard.cloud/p/beckon"><span data-l="en">An OpenYard project</span><span data-l="vi">Một dự án của OpenYard</span></a>
+  </footer>
+</div>
+<script>
+(function () {
+  var root = document.documentElement;
+  var titles = {
+    en: 'beckon: give Claude Code work from Slack or Telegram',
+    vi: 'beckon: giao việc cho Claude Code từ Slack hoặc Telegram'
+  };
+  function setLang(lang) {
+    root.lang = lang;
+    document.title = titles[lang];
+    document.querySelectorAll('.lang button').forEach(function (b) {
+      b.setAttribute('aria-pressed', String(b.dataset.set === lang));
+    });
+    document.querySelectorAll('.copy').forEach(function (b) { b.textContent = b.dataset[lang]; });
+  }
+  var saved = null;
+  try { saved = localStorage.getItem('beckon-lang'); } catch (e) { /* storage is off: use the browser's language */ }
+  var first = saved === 'en' || saved === 'vi' ? saved : (/^vi\b/i.test(navigator.language || '') ? 'vi' : 'en');
+  setLang(first);
+  document.querySelectorAll('.lang button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      setLang(b.dataset.set);
+      try { localStorage.setItem('beckon-lang', b.dataset.set); } catch (e) { /* not remembered, still switched */ }
+    });
+  });
+  document.querySelectorAll('.copy').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var text = document.getElementById(b.dataset.copy).textContent;
+      var lang = root.lang === 'vi' ? 'Vi' : 'En';
+      var done = function () {
+        b.textContent = b.dataset['done' + lang];
+        setTimeout(function () { b.textContent = b.dataset[root.lang]; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () { select(b.dataset.copy); });
+      } else {
+        select(b.dataset.copy);
+      }
+    });
+  });
+  function select(id) {
+    var range = document.createRange();
+    range.selectNodeContents(document.getElementById(id));
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+})();
+</script>
+</body>
+</html>

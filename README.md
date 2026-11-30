@@ -40,8 +40,17 @@ Mention `@beckon` with a task. It starts Claude Code in a fresh git worktree of 
 ## Set up
 
 ```sh
-npm install -g github:openyard-cloud/beckon
 cd ~/code/myapp      # a repository you want beckon to work on
+curl -fsSL https://beckon.openyard.cloud/install.sh | sh
+```
+
+The [install script](site/install.sh) needs no sudo. It puts beckon in `~/.beckon/app`, writes the `beckon` command to `~/.local/bin`, and starts `beckon init`. When Node.js is missing or older than 22, it downloads the official Node.js 22 build into `~/.beckon/node` and checks it against nodejs.org's checksums. Run the same command again to update: your settings stay, and the background service restarts after running tasks finish.
+
+Or install with npm, when you already have Node.js 22 or newer:
+
+```sh
+npm install -g github:openyard-cloud/beckon
+cd ~/code/myapp
 beckon init
 ```
 
