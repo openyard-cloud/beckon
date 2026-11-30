@@ -54,8 +54,18 @@ export function childEnv(base, extra, { allowApiKey = false } = {}) {
   return env;
 }
 
-// One stream-json input line: a user message.
-export const userMessage = (text) => JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n';
+// One stream-json input line: a user message, with the images people attached to it
+// ({ mediaType, data } in base64) ahead of the words.
+export const userMessage = (text, images = []) => JSON.stringify({
+  type: 'user',
+  message: {
+    role: 'user',
+    content: [
+      ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
+      { type: 'text', text },
+    ],
+  },
+}) + '\n';
 
 // One stream-json input line: "no" to a connector's question (an MCP elicitation) that reached
 // beckon as a control request, which happens when no hook answered it.
@@ -66,7 +76,7 @@ export const declineElicitation = (requestId) => JSON.stringify({ type: 'control
 // onInput gets send(text): it hands a message to the running turn (Claude Code reads it at its
 // next step) and returns false once the run takes no more input. Input closes at a result
 // with no background task left, so the run then ends as with a plain -p prompt.
-export function runClaude({ bin = 'claude', args, cwd, env, prompt, onEvent = () => {}, onInput = () => {}, signal, spawnImpl = spawn, idleCloseMs = 60_000 }) {
+export function runClaude({ bin = 'claude', args, cwd, env, prompt, images = [], onEvent = () => {}, onInput = () => {}, signal, spawnImpl = spawn, idleCloseMs = 60_000 }) {
   return new Promise((resolve) => {
     const started = Date.now();
     // Own process group: a service manager stopping beckon signals beckon's group, and the
@@ -191,11 +201,11 @@ export function runClaude({ bin = 'claude', args, cwd, env, prompt, onEvent = ()
       finish({ exitCode: code });
     });
     child.stdin.on('error', () => { open = false; });
-    child.stdin.write(userMessage(prompt));
-    onInput((text) => {
+    child.stdin.write(userMessage(prompt, images));
+    onInput((text, more = []) => {
       if (!open || settled) return false;
       try {
-        child.stdin.write(userMessage(text));
+        child.stdin.write(userMessage(text, more));
         return true;
       } catch {
         return false;

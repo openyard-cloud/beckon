@@ -40,7 +40,7 @@ if (process.env.FAKE_CLAUDE_LOG) {
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const textOf = (line) => {
   try {
-    return JSON.parse(line).message.content.map((c) => c.text ?? '').join('');
+    return JSON.parse(line).message.content.map((c) => (c.type === 'image' ? `[image ${c.source.media_type}] ` : c.text ?? '')).join('');
   } catch {
     return line;
   }

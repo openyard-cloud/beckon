@@ -115,6 +115,8 @@ beckon-attach $TMPDIR/checkout.mp4 --title "Checkout on iPhone 15" --comment "Pa
 
 Only images, videos and PDFs go (up to 1 GB), checked by their content rather than their name, so a settings or key file cannot be sent by renaming it. A file in a temporary folder is deleted once it is in Slack. In a team, the lead hands the command to the member doing the recording. This needs the `files:write` scope: apps made from an older manifest add it under *OAuth & Permissions > Bot Token Scopes* and reinstall the app. Until then Claude says the file could not be sent. Ask for another place ("upload to Google Drive") and it goes there instead.
 
+**Images you send.** Attach a screenshot to a message ("phần này hơi trống") and Claude sees the image itself, as in the Claude app. Mention beckon in a thread that already has screenshots and the latest four come along. Up to 8 images a message; large ones are made smaller first. Other files (PDFs, spreadsheets) are not passed on yet: Claude is told they are there and that it cannot open them. This needs the `files:read` scope: apps made from an older manifest add it under *OAuth & Permissions > Bot Token Scopes* and reinstall the app. Until then Claude says it cannot see the image, rather than guessing.
+
 **Pages people can open (artifacts).** With `"artifacts": true` in the config, Claude can publish an HTML page to claude.ai with its Artifact tool and post the link: a report with charts, a dashboard, a prototype people can click through.
 
 - The page is private to the Claude account on the machine until its owner shares it from claude.ai.
