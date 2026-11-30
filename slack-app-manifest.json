@@ -5,10 +5,14 @@
     "background_color": "#1f2933"
   },
   "features": {
+    "agent_view": {
+      "agent_description": "Runs Claude Code on your own machine: give it a task and it works in its own thread."
+    },
     "app_home": {
       "home_tab_enabled": false,
       "messages_tab_enabled": true,
-      "messages_tab_read_only_enabled": false
+      "messages_tab_read_only_enabled": false,
+      "agent_tasks_enabled": false
     },
     "bot_user": {
       "display_name": "beckon",
@@ -19,6 +23,7 @@
     "scopes": {
       "bot": [
         "app_mentions:read",
+        "assistant:write",
         "channels:history",
         "channels:read",
         "chat:write",
@@ -34,6 +39,7 @@
   "settings": {
     "event_subscriptions": {
       "bot_events": [
+        "app_home_opened",
         "app_mention",
         "message.channels",
         "message.groups",
