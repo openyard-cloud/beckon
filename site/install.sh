@@ -63,6 +63,10 @@ good_node() {
   [ "$major" -ge "$NODE_MAJOR" ]
 }
 
+# Everything runs from one function, called on the last line: if the download of this script is
+# cut short, the shell reads an unfinished function and runs nothing.
+main() {
+
 case "$(uname -s)" in
   Darwin) os=darwin ;;
   Linux) os=linux ;;
@@ -220,3 +224,7 @@ elif [ -t 1 ] && (: < /dev/tty) 2>/dev/null; then
 else
   say "Done. Next, run: beckon init"
 fi
+
+}
+
+main "$@"
