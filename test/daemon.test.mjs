@@ -162,6 +162,26 @@ test('a task from someone in users carries no note about owners', async () => {
   await close();
 });
 
+test('artifacts: off unless the config turns them on; on, Claude gets its Artifact tool and is told when to use it', async () => {
+  const off = await setup({ env: { CLAUDE_CODE_ARTIFACT: undefined } });
+  await off.beckon.handleEvent(mention('hi'));
+  await off.done();
+  const [plain] = off.claudeRuns();
+  assert.equal(plain.artifact, null, 'Claude Code\'s switch is left alone');
+  assert.doesNotMatch(plain.argv[plain.argv.indexOf('--append-system-prompt') + 1], /Artifact tool/);
+  await off.close();
+
+  const on = await setup({ config: { artifacts: true }, env: { CLAUDE_CODE_ARTIFACT: undefined } });
+  await on.beckon.handleEvent(mention('hi'));
+  await on.done();
+  const [run] = on.claudeRuns();
+  assert.equal(run.artifact, '1');
+  assert.match(run.argv[run.argv.indexOf('--append-system-prompt') + 1], /publish its HTML file with the Artifact tool and put the link in your final message/);
+  await on.close();
+
+  assert.deepEqual(validateConfig({ users: ['U1'], projects: { p: { path: '/tmp' } }, artifacts: 'yes' }).errors, ['artifacts: true or false']);
+});
+
 test('someone not in users cannot use a DM, and is told who can give work', async () => {
   const { beckon, slack, claudeRuns, done, close } = await setup();
   await beckon.handleEvent(msg({ channel: 'D999', channel_type: 'im', user: 'U999', text: 'fix the build' }));

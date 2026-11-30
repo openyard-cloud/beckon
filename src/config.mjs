@@ -219,9 +219,13 @@ export function validateConfig(raw) {
   };
 
   if (raw.openChannels !== undefined && typeof raw.openChannels !== 'boolean') errors.push('openChannels: true or false');
+  if (raw.artifacts !== undefined && typeof raw.artifacts !== 'boolean') errors.push('artifacts: true or false');
 
   const config = {
     users: isStringArray(users) ? users : [],
+    // Claude may publish a page to claude.ai with its Artifact tool. Claude Code keeps that tool
+    // off when it runs without a terminal, as beckon runs it; true turns it on for beckon's runs.
+    artifacts: raw.artifacts === true,
     // Anyone in a channel beckon is in may give it work there; false keeps that to `users`.
     openChannels: raw.openChannels !== false,
     projects,

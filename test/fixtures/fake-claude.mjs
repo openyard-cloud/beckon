@@ -33,7 +33,7 @@ const opt = (name) => {
 const sessionId = opt('--session-id') ?? opt('--resume');
 const settings = JSON.parse(opt('--settings') ?? '{}');
 if (process.env.FAKE_CLAUDE_LOG) {
-  appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ argv, cwd: process.cwd(), apiKey: process.env.ANTHROPIC_API_KEY ?? null }) + '\n');
+  appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ argv, cwd: process.cwd(), apiKey: process.env.ANTHROPIC_API_KEY ?? null, artifact: process.env.CLAUDE_CODE_ARTIFACT ?? null }) + '\n');
 }
 
 // Input is stream-json: one user message per line, later ones while the run works.
