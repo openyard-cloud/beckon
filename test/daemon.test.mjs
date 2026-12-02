@@ -49,6 +49,7 @@ async function setup({ config: extra = {}, env: extraEnv = {}, withFile = false,
     removeWorktree: async () => ({ removed: true }),
     configFile,
     scanLeftovers: async () => ({ processes: [], containers: [], simulators: [], emulators: [] }),
+    learnQuietMs: 50,
     ...beckonOptions,
   });
   const hook = await startHookServer((body) => beckon.onHook(body));
@@ -1382,6 +1383,33 @@ test('a run that went straight through is not asked, a reply in the thread is, a
   assert.equal(off.claudeRuns().filter((r) => r.argv?.includes('--fork-session')).length, 0);
   assert.doesNotMatch(off.claudeRuns()[0].argv.join(' '), /notes earlier runs on this project saved/);
   await off.close();
+});
+
+test('a thread of many short turns is looked back at once, after it goes quiet, for all their reasons; a restart does not wait for the quiet', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup({ beckonOptions: { learnQuietMs: 1500 } });
+  const backs = () => claudeRuns().filter((r) => r.lookBack);
+  const first = mention('FLAKY release it');
+  await beckon.handleEvent(first);
+  await done();
+  await beckon.handleEvent(msg({ text: 'no, release to staging first', thread_ts: first.ts }));
+  await done();
+  await beckon.handleEvent(msg({ text: 'and use the beta track', thread_ts: first.ts }));
+  await done();
+  assert.equal(backs().length, 0, 'nothing while people keep talking');
+  await waitFor(() => backs().length === 1 && beckon.learning.size === 0, { timeout: 8000 });
+  assert.match(backs()[0].asks, /failed before a later try/);
+  assert.match(backs()[0].asks, /a person replied/);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(slack.posts().filter((p) => /Noted for next time/.test(p.text ?? '')).length, 1, 'one note line in the thread');
+
+  // A restart looks back at once at what still waited for the quiet.
+  await beckon.handleEvent(msg({ text: 'next time ask before you release', thread_ts: first.ts }));
+  await done();
+  assert.equal(beckon.toLearn.size, 1);
+  await beckon.shutdownGracefully(5000);
+  assert.equal(backs().length, 2);
+  assert.equal(beckon.toLearn.size, 0);
+  await close();
 });
 
 test('a correction that lands while the last look back still works is looked at once it is done; stopping beckon ends look backs', async () => {

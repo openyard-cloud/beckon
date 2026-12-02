@@ -81,7 +81,7 @@ if (prompt.startsWith('beckon: this run is over')) {
   ];
   const decisions = tries.map(([tool, input]) => `${tool}:${runHook('PreToolUse', { tool_name: tool, tool_input: input })?.hookSpecificOutput?.permissionDecision ?? 'none'}`);
   if (process.env.FAKE_LEARN_SLOW) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_LEARN_SLOW)));
-  if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ lookBack: decisions, thread: process.env.BECKON_THREAD }) + '\n');
+  if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ lookBack: decisions, thread: process.env.BECKON_THREAD, asks: prompt.match(/beckon asks because (.+)\./)?.[1] }) + '\n');
   emit({ type: 'result', subtype: 'success', is_error: false, result: process.env.FAKE_LEARN_NOTHING ? 'Looked.\nNothing to note.' : 'Looked.\nNoted: release needs FLAG=1', num_turns: 3 });
   process.exit(0);
 }
