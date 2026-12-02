@@ -410,6 +410,13 @@ Limits:
 - `--env` puts the value in the command's environment, which other processes of the same macOS user can read while it runs. Prefer stdin or `--file`.
 - Values are limited to 8 KB.
 
+**It learns from runs that had to work something out.** The first time beckon submits a build to the stores, it may have to try a few things and ask you a question. When a run had to ask, was corrected, had a step denied, or found its way by trying (a command failed, then a later try of the same command worked), beckon asks Claude afterwards what the next run should know. Claude saves the steps that worked and the traps to avoid in the project's memory (Claude Code's own memory for that repository, which every later run starts with, in any worktree), and the thread gets one line: *Noted for next time: ...*. If a lesson is wrong, say so in the thread and the next look back fixes it.
+
+- It happens after the answer is posted, so nobody waits for it, and in a copy of the thread's conversation, so the thread itself does not change. It reads the same prompt cache as the run, so it costs a small part of one.
+- Runs that went straight through are not asked, and most of the ones that are asked change nothing. At most two notes a run, and a note that already covers the topic is edited rather than a second one added.
+- While it looks back, Claude can read and write notes in the project's memory folder and nothing else: no commands, no other files, no connectors. A note that looks like it holds a password, key or token is refused; notes name where a secret lives instead.
+- `"learn": false` turns it off, for every project or for one. Notes live on this machine, under `~/.claude/projects/<project>/memory/`, like those Claude Code writes in a terminal session.
+
 ## Config
 
 ```jsonc
@@ -417,6 +424,7 @@ Limits:
   "users": ["U0123ABCD"],                 // the owners: they approve, press buttons and change settings (Telegram: "UTG123456789")
   "openChannels": true,                   // anyone in a channel beckon is in may give it work; false: users only
   "artifacts": false,                     // true: Claude can publish pages to claude.ai (see "Pages people can open")
+  "learn": true,                          // false: runs do not note what they learned (see "It learns")
   "projects": {
     "myapp": {
       "path": "~/code/myapp",
@@ -426,6 +434,7 @@ Limits:
       "permissionMode": "acceptEdits",    // default, acceptEdits, auto, plan, bypassPermissions, dontAsk
       "setup": "npm ci",                  // optional, runs once in each new worktree
       "instructions": "Open PRs as drafts.", // optional, added to Claude's system prompt
+      "learn": true,                      // false: this project's runs do not note what they learned
       "mcpConfig": "~/.beckon/mcp-screen.json", // optional, extra MCP servers for this project's runs
       "agents": { "qa": { "skills": ".claude/roles/qa" } }, // optional, see "Agents"
       "defaultAgent": "qa",              // optional

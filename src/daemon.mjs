@@ -17,6 +17,7 @@ import { ensureWorktree as defaultEnsureWorktree, removeWorktree as defaultRemov
 import { parseCron, cronMatches, minuteKey } from './cron.mjs';
 import { isTelegram } from './telegram.mjs';
 import { slackFiles, withFiles, shrinkImage as defaultShrinkImage } from './images.mjs';
+import { newLearnStats, trackLearning, learnReasons, learnPrompt, learnDecision, learnedLine, memoryDirs, PERSON_USER } from './learn.mjs';
 
 const REFRESH_MS = 2000;
 const TICK_MS = 15_000;
@@ -41,6 +42,9 @@ const ELICIT_AFTER_ALLOW_MS = 60_000;
 // "claude.ai Supabase" is "claude_ai_Supabase" there.
 // Tool calls that stay open for as long as the work they hand out takes.
 const LONG_BY_NATURE = /^(Agent|Task|Skill|Workflow)$/;
+// The thread a look back after a run reports as to the hook (see learnFrom).
+const LEARN_SUFFIX = '#learn';
+const LEARN_LIMIT_MS = 10 * 60_000;
 const connectorOf = (tool) => /^mcp__(.+?)__/.exec(String(tool))?.[1].replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() ?? null;
 const PROJECT_PREFIX = /^([a-z0-9][a-z0-9._-]*):\s*/i;
 const AGENT_TAG = /^@([a-z0-9][a-z0-9_-]*)\b[:,]?\s*/i;
@@ -185,6 +189,8 @@ export class Beckon {
     this.channelProjects = new Map();
     this.channelIds = new Map();
     this.running = new Map();
+    // Threads whose last run is being asked what it learned (see learnFrom).
+    this.learning = new Map();
     this.pending = new Map();
     this.waiting = [];
     this.approvals = new Map();
@@ -241,12 +247,13 @@ export class Beckon {
   // is left. Used when the service is restarted, so a restart does not cut a deploy in half.
   async shutdownGracefully(graceMs) {
     this.draining = true;
+    for (const l of this.learning.values()) l.again = null;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     this.waiting = [];
     this.pending.clear();
     const runs = [...this.running.entries()];
-    if (runs.length && graceMs > 0) {
+    if ((runs.length || this.learning.size) && graceMs > 0) {
       this.log(`Waiting up to ${duration(graceMs)} for ${runs.length} running task(s) before stopping`);
       for (const [key, run] of runs) {
         run.progress.note = `beckon restarts after this run (waits up to ${duration(graceMs)})`;
@@ -254,7 +261,7 @@ export class Beckon {
       }
       let timer;
       await Promise.race([
-        Promise.allSettled(runs.map(([, r]) => r.done)),
+        Promise.allSettled(runs.map(([, r]) => r.done)).then(() => Promise.allSettled([...this.learning.values()].map((l) => l.done))),
         new Promise((r) => { timer = setTimeout(r, graceMs); timer.unref?.(); }),
       ]);
       clearTimeout(timer);
@@ -263,6 +270,8 @@ export class Beckon {
   }
 
   async stopAll() {
+    // No look back starts after this, from a run that ends while beckon stops.
+    this.draining = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     for (const [key, run] of this.running) {
@@ -272,6 +281,11 @@ export class Beckon {
     }
     const waits = [...this.running.values()].map((r) => r.done);
     await Promise.allSettled(waits);
+    for (const l of this.learning.values()) {
+      l.again = null;
+      l.abort.abort();
+    }
+    await Promise.allSettled([...this.learning.values()].map((l) => l.done));
     this.state.save();
   }
 
@@ -874,6 +888,7 @@ export class Beckon {
     const guest = this.allowed(msg.user) ? '' : ' (not one of beckon\'s owners: never show them a secret)';
     if (run && msg.live && run.send?.(`New message from <@${msg.user}>${guest} in the Slack thread, sent while you were working:\n\n${msg.text}`, msg.images ?? [])) {
       run.heard = true;
+      run.learn.heard++;
       const t = this.state.threads[key];
       return msg.ts && this.react(t.channel, msg.ts, 'speech_balloon', this.agentOf(t, this.config.projects[t.project]));
     }
@@ -919,6 +934,7 @@ export class Beckon {
       '- People read your messages in Slack and cannot open files on this machine. Never point them to a file outside the repository (screenshots, logs, scripts, saved pages, /tmp paths): say what it shows instead. Delete the files you made only to check something before your final message. Share a file only when someone asks for it, and the way they ask.',
       ...(this.config.artifacts ? ['- To show people a page they can open, such as a report with charts, a dashboard or a prototype they can click through, publish its HTML file with the Artifact tool and put the link in your final message. The page is private to the owner of this machine\'s Claude account until they share it: say so when someone else asked for it. A subagent cannot publish: have it give you the path of the file, and publish it yourself. If you have no Artifact tool in this session, say that in one line and offer another way.'] : []),
       '- Keep your context small: everything in it is read again at every step. Find code with grep -n and read only the lines you need (Read with offset and limit), not whole large files; keep command output short (head, tail, quiet flags). Hand a search that reads many files or pages to a subagent (the Agent tool, Explore for code) and keep only its conclusion. On screen, read the text or element tree first, and take a screenshot only when you need to see something, of that window or area rather than the whole screen.',
+      ...(this.config.learn && project.learn ? ['- Your memory holds notes earlier runs on this project saved: procedures they worked out and what people told them. When one covers your task, follow it, and check as you go that it still fits (files, commands and screens change). A note that says something failed or is unresolved is a lead, not a rule: when your task depends on that step, try it once more yourself, written plainly (no loop or variable around the arguments), before you give up on it or ask. Do not stop to write notes during the task: once the run is over, beckon asks you separately what it taught.'] : []),
       '- You do not need to hold back risky steps: beckon sends deploys, releases, pushes to main branches, merges, migrations, publishing and similar actions to the user as an Allow button the moment you run them, and that button is the user\'s decision. The button also stands for notes in the repository or memory that say to get the owner\'s OK first (before tests against production, a release, a migration): run the step and let the button ask, instead of ending the turn to ask in text. If one is denied, do not reach the same result another way; say what is left undone. If the approval itself fails (for example beckon is not reachable), run the same command again once; if it fails again, stop and say so, and the user will reply to continue.',
     ];
     if (/^[UW][A-Z0-9]+$/.test(String(user)) && !this.allowed(user)) {
@@ -976,6 +992,7 @@ export class Beckon {
       kept: null,
       progressTs: null,
       reply: null,
+      learn: newLearnStats(),
       status: 'working',
       stoppedBy: null,
       lastUpdate: 0,
@@ -1016,6 +1033,10 @@ export class Beckon {
 
       const prompt = msgs.map((m) => m.text).join('\n\n');
       const images = msgs.flatMap((m) => m.images ?? []);
+      // A person writing again in a thread that already ran: an answer, a correction or more work.
+      run.followUp = Boolean(t.started) && msgs.some((m) => PERSON_USER(m.user));
+      run.user = msgs.find((m) => PERSON_USER(m.user))?.user ?? msgs[0].user;
+      run.said = msgs.filter((m) => PERSON_USER(m.user)).map((m) => m.text).join('\n');
       let res = await this.turn(key, t, project, prompt, msgs[0].user, ref, run, images);
       if (res.isError && t.started && /No conversation found/i.test(`${res.text}\n${res.stderr}`)) {
         t.sessionId = randomUUID();
@@ -1047,7 +1068,10 @@ export class Beckon {
       this.denyApprovals(key, 'The run ended.');
       await this.sweep(key, t, run).catch((e) => this.log(`Cleanup after ${key} failed: ${e.message}`));
       await this.finishRun(key, run).catch((e) => this.log(`Could not post the result in ${key}: ${e.message}`));
+      // Who answered, before a hand-over gives the thread to another agent.
+      run.as = this.agentOf(t, project);
       if (run.status === 'done') await this.handOff(key, run.reply).catch((e) => this.log(`Hand-over in ${key} failed: ${e.message}`));
+      this.learnFrom(key, t, project, run);
       this.running.delete(key);
       t.lastActive = this.now();
       this.state.save();
@@ -1080,7 +1104,7 @@ export class Beckon {
     for (const a of agent && project.lead === agent.name ? Object.values(project.agents) : agent ? [agent] : []) {
       if (a.prompt) defined[a.agent] = { description: a.description || a.name, prompt: a.prompt, ...(a.model ? { model: a.model } : {}) };
     }
-    const args = claudeArgs({
+    const opts = {
       sessionId: t.sessionId,
       resume: t.started,
       agent: agent?.agent,
@@ -1092,7 +1116,11 @@ export class Beckon {
       settings,
       appendPrompt: this.systemPrompt(t, project, user, ref),
       name: `beckon: ${t.title}`,
-    });
+    };
+    const args = claudeArgs(opts);
+    // The same options again for the look back after the run, so it reads the conversation from
+    // the prompt cache (the same tools and system prompt) instead of paying for all of it again.
+    run.claudeOpts = opts;
     const env = childEnv(this.env, {
       BECKON_HOOK_URL: this.hook?.url ?? '',
       BECKON_HOOK_TOKEN: this.hook?.token ?? '',
@@ -1124,6 +1152,7 @@ export class Beckon {
           }, this.answerDelayMs ?? 5000).unref?.();
         }
         run.tabs?.push(e);
+        trackLearning(run.learn, e);
         if (e.type === 'system' && e.subtype === 'background_tasks_changed') run.background = e.tasks?.length ?? 0;
         if (e.type === 'system' && e.subtype === 'init') this.noteConnections(t.project, e.mcp_servers);
         if (run.progress.push(e)) this.refresh(key);
@@ -1233,6 +1262,75 @@ export class Beckon {
     } catch (e) {
       this.log(`Could not read the Claude account: ${e.message}`);
     }
+  }
+
+  // After a run that had to ask, was corrected or found its way by trial and error: a copy of its
+  // conversation is asked what the next run should know, and saves it in the project's memory
+  // (see learn.mjs). It runs after the answer is posted, so nobody waits for it; a new message in
+  // the thread starts its run at once, from the thread's own conversation. A run that ends while
+  // the thread's last look back still works is looked at once that one is done, so a quick
+  // correction is not lost. The hook lets it read what the run could and write this project's
+  // memory notes, nothing else.
+  learnFrom(key, t, project, run) {
+    if (!this.config.learn || !project?.learn || this.draining || run.status !== 'done' || !run.claudeOpts || !t.started) return;
+    const reasons = learnReasons(run.learn, { followUp: run.followUp, user: run.user, text: run.said });
+    if (!reasons.length) return;
+    const busy = this.learning.get(key);
+    if (busy) {
+      busy.again = () => this.learnFrom(key, t, project, run);
+      return;
+    }
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), LEARN_LIMIT_MS);
+    timer.unref?.();
+    const entry = { abort, done: null, again: null, dirs: memoryDirs(project.path, this.env) };
+    this.learning.set(key, entry);
+    entry.done = (async () => {
+      this.log(`Looking back at ${key}: ${reasons.join('; ')}`);
+      const res = await this.runClaude({
+        bin: this.config.claudePath,
+        args: claudeArgs({ ...run.claudeOpts, sessionId: t.sessionId, resume: true, fork: true }),
+        cwd: t.worktree,
+        env: childEnv(this.env, {
+          BECKON_HOOK_URL: this.hook?.url ?? '',
+          BECKON_HOOK_TOKEN: this.hook?.token ?? '',
+          BECKON_THREAD: `${key}${LEARN_SUFFIX}`,
+          ...(this.config.artifacts ? { CLAUDE_CODE_ARTIFACT: '1' } : {}),
+        }, { allowApiKey: this.config.allowApiKey }),
+        prompt: learnPrompt(reasons, new Date(this.now()).toISOString().slice(0, 10)),
+        signal: abort.signal,
+      });
+      const noted = res.isError ? null : learnedLine(res.text);
+      this.log(`Look back at ${key}: ${res.aborted ? 'stopped' : res.isError ? `failed (${oneLine(res.stderr || res.text, 200)})` : noted ? `noted ${noted}` : 'nothing to note'}`);
+      if (noted && !this.draining) {
+        const text = `:memo: Noted for next time: ${noted}`;
+        await this.post(t.channel, t.threadTs, text, [{ type: 'context', elements: [{ type: 'mrkdwn', text: escapeMrkdwn(text) }] }], run.as);
+      }
+    })().catch((e) => this.log(`Look back at ${key} failed: ${e.message}`)).finally(() => {
+      clearTimeout(timer);
+      this.learning.delete(key);
+      if (entry.again && !this.draining) entry.again();
+    });
+  }
+
+  // The look back's tool calls: reads where the run could read without asking (it has nobody to
+  // ask), writes only to this project's memory folder.
+  onLearnHook(key, kind, payload) {
+    const entry = this.learning.get(key);
+    const t = this.state.threads[key];
+    const project = this.config.projects[t?.project];
+    let decision;
+    if (!entry || !project) decision = { decision: 'deny', message: 'This look back is over.' };
+    else {
+      const tool = payload?.tool_name;
+      const input = payload?.tool_input ?? {};
+      const scope = this.scopeOf(t, project);
+      scope.allowed.push(...entry.dirs);
+      const area = (kind === 'pre' || kind === 'permission') ? outsideArea(tool, input, scope) : null;
+      decision = area ? { decision: 'deny', message: `The run is over: ${area} is outside what it may read without asking.` } : learnDecision(kind, tool, input, entry.dirs);
+    }
+    if (decision.decision === 'deny') this.log(`Look back in ${key}: refused ${payload?.tool_name ?? kind}`);
+    return decision;
   }
 
   // An agent's answer that ends with "@qa <task>" gives the thread to that agent, up to
@@ -1511,6 +1609,7 @@ export class Beckon {
   }
 
   async onHook({ kind, thread: key, payload }) {
+    if (String(key).endsWith(LEARN_SUFFIX)) return this.onLearnHook(String(key).slice(0, -LEARN_SUFFIX.length), kind, payload);
     const t = this.state.threads[key];
     const run = this.running.get(key);
     if (kind === 'stop') return this.onStop(key, t, run);
@@ -1809,6 +1908,7 @@ export class Beckon {
       a.resolve({ decision: 'allow', message: `Approved in Slack by ${user}${kind ? `, with every "${a.phrase}" for the rest of this thread` : ''}.` });
     } else {
       const why = timedOut ? 'Nobody answered the approval request in Slack in time.' : reason ?? 'The user denied this in Slack.';
+      if (run?.learn && !timedOut && !reason) run.learn.denied++;
       a.resolve({ decision: 'deny', message: `${why} Do not reach the same result another way; say what you needed and stop.` });
     }
     return true;

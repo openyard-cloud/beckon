@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { Beckon } from '../src/daemon.mjs';
+import { memoryDirs } from '../src/learn.mjs';
 import { validateConfig } from '../src/config.mjs';
 import { StateStore } from '../src/state.mjs';
 import { startHookServer } from '../src/hookserver.mjs';
@@ -1332,4 +1333,78 @@ test('the Claude account: who is signed in, the plan, and when the sign-in runs 
   } finally {
     await close();
   }
+});
+
+test('a run that found its way by trial and error is asked afterwards what it learned, in a fork that may only write memory notes', async () => {
+  const { beckon, slack, claudeRuns, done, close, home } = await setup({ env: { CLAUDE_CONFIG_DIR: join(tempDir(), 'claude') } });
+  beckon.env.FAKE_MEMORY_DIR = memoryDirs(home, beckon.env).at(-1);
+  beckon.env.FAKE_OUTSIDE_FILE = join(dirname(home), 'someone-elses-project', '.env');
+  const first = mention('FLAKY release it');
+  await beckon.handleEvent(first);
+  await done();
+  await waitFor(() => beckon.learning.size === 0 && claudeRuns().some((r) => r.lookBack));
+  const runs = claudeRuns();
+  const main = runs[0];
+  const back = runs.find((r) => r.argv?.includes('--fork-session'));
+  const sid = main.argv[main.argv.indexOf('--session-id') + 1];
+  assert.equal(back.argv[back.argv.indexOf('--resume') + 1], sid, 'the look back reads the run\'s own conversation');
+  assert.ok(back.argv.includes('--no-session-persistence'), 'and leaves no session behind');
+  assert.equal(back.argv[back.argv.indexOf('--append-system-prompt') + 1], main.argv[main.argv.indexOf('--append-system-prompt') + 1], 'with the same system prompt, so the prompt cache holds');
+  assert.match(main.argv[main.argv.indexOf('--append-system-prompt') + 1], /notes earlier runs on this project saved/);
+  const log = runs.find((r) => r.lookBack);
+  assert.match(log.thread, /#learn$/);
+  assert.deepEqual(log.lookBack, ['Write:allow', 'Edit:deny', 'Write:deny', 'Bash:deny', 'Read:none', 'Write:deny', 'Read:deny'], 'a note in this project\'s memory; no secret, no other file, no command, no other project\'s memory, no reading next door');
+  await waitFor(() => slack.posts().some((p) => /Noted for next time: release needs FLAG=1/.test(p.text)));
+  assert.ok(slack.posts().at(-1).thread_ts === first.ts);
+  await close();
+});
+
+test('a run that went straight through is not asked, a reply in the thread is, and learn: false turns it off', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup({ env: { FAKE_LEARN_NOTHING: '1' } });
+  const first = mention('hello there');
+  await beckon.handleEvent(first);
+  await done();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(claudeRuns().filter((r) => r.argv?.includes('--fork-session')).length, 0, 'a plain run is not asked');
+  await beckon.handleEvent(msg({ text: 'no, use the staging database', thread_ts: first.ts }));
+  await done();
+  await waitFor(() => beckon.learning.size === 0 && claudeRuns().some((r) => r.lookBack));
+  assert.ok(!slack.posts().some((p) => /Noted for next time/.test(p.text ?? '')), 'nothing noted, nothing posted');
+  await close();
+
+  const off = await setup({ config: { learn: false } });
+  const m = mention('FLAKY release it');
+  await off.beckon.handleEvent(m);
+  await off.done();
+  await off.beckon.handleEvent(msg({ text: 'and again', thread_ts: m.ts }));
+  await off.done();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(off.claudeRuns().filter((r) => r.argv?.includes('--fork-session')).length, 0);
+  assert.doesNotMatch(off.claudeRuns()[0].argv.join(' '), /notes earlier runs on this project saved/);
+  await off.close();
+});
+
+test('a correction that lands while the last look back still works is looked at once it is done; stopping beckon ends look backs', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup({ env: { FAKE_LEARN_SLOW: '800' } });
+  const first = mention('FLAKY release it');
+  await beckon.handleEvent(first);
+  await done();
+  await waitFor(() => beckon.learning.size === 1);
+  await beckon.handleEvent(msg({ text: 'no, release to staging first', thread_ts: first.ts }));
+  await done();
+  await waitFor(() => claudeRuns().filter((r) => r.lookBack).length === 2, { timeout: 8000 });
+  await waitFor(() => beckon.learning.size === 0);
+  const notes = slack.posts().filter((p) => /Noted for next time/.test(p.text ?? ''));
+  assert.equal(notes.length, 2);
+  assert.ok(notes.every((p) => p.thread_ts === first.ts));
+
+  // A look back still going when beckon stops is stopped with it, and none starts after.
+  await beckon.handleEvent(msg({ text: 'and use the beta track', thread_ts: first.ts }));
+  await done();
+  await waitFor(() => beckon.learning.size === 1);
+  const before = claudeRuns().filter((r) => r.lookBack).length;
+  await close();
+  assert.equal(beckon.learning.size, 0);
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.equal(claudeRuns().filter((r) => r.lookBack).length, before, 'the stopped look back never got to write');
 });

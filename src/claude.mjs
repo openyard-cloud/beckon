@@ -19,11 +19,15 @@ export function hookSettings({ nodePath, hookScript, timeoutSeconds, contextWind
   };
 }
 
-export function claudeArgs({ sessionId, resume, model, permissionMode, settings, appendPrompt, name, mcpConfig, agent, agents = null, pluginDirs = [] }) {
+export function claudeArgs({ sessionId, resume, fork = false, model, permissionMode, settings, appendPrompt, name, mcpConfig, agent, agents = null, pluginDirs = [] }) {
   // Input as stream-json too: messages written to stdin while the run works reach it mid-turn.
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json'];
-  if (resume) args.push('--resume', sessionId);
-  else {
+  if (resume) {
+    args.push('--resume', sessionId);
+    // A look back over the conversation (see learn.mjs): a copy of it, so the thread's own
+    // conversation does not change, kept nowhere once it ends.
+    if (fork) args.push('--fork-session', '--no-session-persistence');
+  } else {
     args.push('--session-id', sessionId);
     if (name) args.push('--name', name);
   }
