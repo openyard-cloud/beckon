@@ -20,6 +20,11 @@
 //   SUBAGENTS       as the lead: start dev and qa as subagents, then report
 //   TEAMPLAN        as pm: assign dev and qa; once they have finished, report
 //   PINGPONG        answer as the --agent, then tag the other of dev and qa with PINGPONG
+//   FLAKY           a command fails, then the same command works
+//   the look back after a run (its prompt starts "beckon: this run is over"): tries a memory
+//                   note, a note with a secret, a file in the repository and a command through
+//                   the PreToolUse hook, logs each decision, and ends "Noted: ..." (with
+//                   FAKE_LEARN_NOTHING set, "Nothing to note.")
 //   anything else   reply "echo: <prompt>"
 import { execSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
@@ -63,6 +68,24 @@ function runHook(event, payload) {
   return out.trim() ? JSON.parse(out) : null;
 }
 
+if (prompt.startsWith('beckon: this run is over')) {
+  const memory = process.env.FAKE_MEMORY_DIR ?? "/nowhere/projects/x/memory";
+  const tries = [
+    ['Write', { file_path: `${memory}/release.md`, content: 'Run the release with FLAG=1 first.' }],
+    ['Edit', { file_path: `${memory}/release.md`, old_string: 'x', new_string: 'token: ghp_abcdefghijklmnopqrstuvwxyz0123456789' }],
+    ['Write', { file_path: `${process.cwd()}/NOTES.md`, content: 'hi' }],
+    ['Bash', { command: 'git push' }],
+    ['Read', { file_path: `${memory}/MEMORY.md` }],
+    ['Write', { file_path: `${memory.replace(/[^/]+\/memory$/, '-other-project/memory')}/a.md`, content: 'hi' }],
+    ['Read', { file_path: process.env.FAKE_OUTSIDE_FILE }],
+  ];
+  const decisions = tries.map(([tool, input]) => `${tool}:${runHook('PreToolUse', { tool_name: tool, tool_input: input })?.hookSpecificOutput?.permissionDecision ?? 'none'}`);
+  if (process.env.FAKE_LEARN_SLOW) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_LEARN_SLOW)));
+  if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ lookBack: decisions, thread: process.env.BECKON_THREAD }) + '\n');
+  emit({ type: 'result', subtype: 'success', is_error: false, result: process.env.FAKE_LEARN_NOTHING ? 'Looked.\nNothing to note.' : 'Looked.\nNoted: release needs FLAG=1', num_turns: 3 });
+  process.exit(0);
+}
+
 const run = prompt.match(/RUN:(.+)/);
 const perm = prompt.match(/PERM:(.+)/);
 const confirm = prompt.match(/CONFIRM(ONLY|FORM)?/);
@@ -89,6 +112,12 @@ if (confirm) {
     result = `confirm: ${answer.action} (${by})`;
   }
   emit({ type: 'result', subtype: 'success', is_error: false, result, num_turns: 2 });
+} else if (prompt.includes('FLAKY')) {
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'f1', name: 'Bash', input: { command: 'npm run release -- --dry' } }] } });
+  emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'f1', is_error: true, content: 'Error: FLAG is not set' }] } });
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'f2', name: 'Bash', input: { command: 'FLAG=1 npm run release' } }] } });
+  emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'f2', content: 'released' }] } });
+  emit({ type: 'result', subtype: 'success', is_error: false, result: 'released after setting FLAG', num_turns: 3 });
 } else if (prompt.includes('STUCK')) {
   emit({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'k1', name: 'mcp__claude_ai_Supabase__execute_sql', input: { query: 'delete from sessions where id = 1' } }] } });
   await new Promise((r) => setTimeout(r, 1500));

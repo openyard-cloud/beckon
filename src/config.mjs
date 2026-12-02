@@ -131,6 +131,7 @@ export function validateConfig(raw) {
       for (const key of ['baseBranch', 'model', 'setup', 'instructions', 'mcpConfig']) {
         if (p[key] !== undefined && typeof p[key] !== 'string') errors.push(`${at}.${key}: must be a string`);
       }
+      if (p.learn !== undefined && typeof p.learn !== 'boolean') errors.push(`${at}.learn: true or false`);
       const agents = agentsConfig(p.agents, at, isStringArray(channels) ? channels : [], errors);
       if (p.defaultAgent !== undefined && !agents[p.defaultAgent]) errors.push(`${at}.defaultAgent: "${p.defaultAgent}" is not one of this project's agents`);
       if (p.lead !== undefined && !agents[p.lead]) errors.push(`${at}.lead: "${p.lead}" is not one of this project's agents`);
@@ -148,6 +149,8 @@ export function validateConfig(raw) {
         sqlReadFunctions: isStringArray(sqlReadFunctions) ? sqlReadFunctions.filter((f) => SQL_NAME.test(f)) : [],
         setup: p.setup ?? null,
         instructions: p.instructions ?? null,
+        // false: this project's runs are not asked what they learned (see learn in the top level).
+        learn: p.learn !== false,
         mcpConfig: typeof p.mcpConfig === 'string' ? expandHome(p.mcpConfig) : null,
         agents,
         defaultAgent: typeof p.defaultAgent === 'string' && agents[p.defaultAgent] ? p.defaultAgent : null,
@@ -220,6 +223,7 @@ export function validateConfig(raw) {
 
   if (raw.openChannels !== undefined && typeof raw.openChannels !== 'boolean') errors.push('openChannels: true or false');
   if (raw.artifacts !== undefined && typeof raw.artifacts !== 'boolean') errors.push('artifacts: true or false');
+  if (raw.learn !== undefined && typeof raw.learn !== 'boolean') errors.push('learn: true or false');
 
   const config = {
     users: isStringArray(users) ? users : [],
@@ -228,6 +232,9 @@ export function validateConfig(raw) {
     artifacts: raw.artifacts === true,
     // Anyone in a channel beckon is in may give it work there; false keeps that to `users`.
     openChannels: raw.openChannels !== false,
+    // After a run that had to ask, was corrected or worked something out by trial and error,
+    // Claude notes what it learned in the project's memory, so the next run goes straight there.
+    learn: raw.learn !== false,
     projects,
     defaultProject: raw.defaultProject ?? (Object.keys(projects).length === 1 ? Object.keys(projects)[0] : null),
     schedules,
