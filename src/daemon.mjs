@@ -45,6 +45,8 @@ const LONG_BY_NATURE = /^(Agent|Task|Skill|Workflow)$/;
 // The thread a look back after a run reports as to the hook (see learnFrom).
 const LEARN_SUFFIX = '#learn';
 const LEARN_LIMIT_MS = 10 * 60_000;
+// How long a thread stays quiet (no message, no run) before its turns are looked back at, once.
+const LEARN_QUIET_MS = 10 * 60_000;
 const connectorOf = (tool) => /^mcp__(.+?)__/.exec(String(tool))?.[1].replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() ?? null;
 const PROJECT_PREFIX = /^([a-z0-9][a-z0-9._-]*):\s*/i;
 const AGENT_TAG = /^@([a-z0-9][a-z0-9_-]*)\b[:,]?\s*/i;
@@ -179,8 +181,9 @@ export class Beckon {
     stopLeftovers = stopProcesses,
     readAccount = defaultReadAccount,
     shrinkImage = defaultShrinkImage,
+    learnQuietMs = LEARN_QUIET_MS,
   }) {
-    Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount, shrinkImage });
+    Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount, shrinkImage, learnQuietMs });
     this.configText = null;
     this.hook = null;
     this.botUserId = null;
@@ -191,6 +194,8 @@ export class Beckon {
     this.running = new Map();
     // Threads whose last run is being asked what it learned (see learnFrom).
     this.learning = new Map();
+    // Threads with something to learn, waiting for the thread to go quiet (see learnFrom).
+    this.toLearn = new Map();
     this.pending = new Map();
     this.waiting = [];
     this.approvals = new Map();
@@ -253,7 +258,7 @@ export class Beckon {
     this.waiting = [];
     this.pending.clear();
     const runs = [...this.running.entries()];
-    if ((runs.length || this.learning.size) && graceMs > 0) {
+    if ((runs.length || this.learning.size || this.toLearn.size) && graceMs > 0) {
       this.log(`Waiting up to ${duration(graceMs)} for ${runs.length} running task(s) before stopping`);
       for (const [key, run] of runs) {
         run.progress.note = `beckon restarts after this run (waits up to ${duration(graceMs)})`;
@@ -261,7 +266,17 @@ export class Beckon {
       }
       let timer;
       await Promise.race([
-        Promise.allSettled(runs.map(([, r]) => r.done)).then(() => Promise.allSettled([...this.learning.values()].map((l) => l.done))),
+        (async () => {
+          await Promise.allSettled(runs.map(([, r]) => r.done));
+          await Promise.allSettled([...this.learning.values()].map((l) => l.done));
+          // Threads waiting to go quiet are looked back at now, so a restart loses no lesson.
+          for (const [key, queued] of this.toLearn) {
+            clearTimeout(queued.timer);
+            this.toLearn.delete(key);
+            this.lookBack(key, queued);
+          }
+          await Promise.allSettled([...this.learning.values()].map((l) => l.done));
+        })(),
         new Promise((r) => { timer = setTimeout(r, graceMs); timer.unref?.(); }),
       ]);
       clearTimeout(timer);
@@ -281,6 +296,8 @@ export class Beckon {
     }
     const waits = [...this.running.values()].map((r) => r.done);
     await Promise.allSettled(waits);
+    for (const queued of this.toLearn.values()) clearTimeout(queued.timer);
+    this.toLearn.clear();
     for (const l of this.learning.values()) {
       l.again = null;
       l.abort.abort();
@@ -1268,20 +1285,45 @@ export class Beckon {
 
   // After a run that had to ask, was corrected or found its way by trial and error: a copy of its
   // conversation is asked what the next run should know, and saves it in the project's memory
-  // (see learn.mjs). It runs after the answer is posted, so nobody waits for it; a new message in
-  // the thread starts its run at once, from the thread's own conversation. A run that ends while
-  // the thread's last look back still works is looked at once that one is done, so a quick
-  // correction is not lost. The hook lets it read what the run could and write this project's
-  // memory notes, nothing else.
+  // (see learn.mjs). It waits until the thread has been quiet for learnQuietMs, so a conversation
+  // of many short turns is looked back at once, over all of them, instead of after every reply;
+  // the reasons of every turn since the last look back add up. Nobody waits for it, and a new
+  // message in the thread starts its run at once, from the thread's own conversation. A thread
+  // that gets quiet again while its last look back still works is looked at once that one is
+  // done. The hook lets it read what the run could and write this project's memory notes,
+  // nothing else.
   learnFrom(key, t, project, run) {
-    if (!this.config.learn || !project?.learn || this.draining || run.status !== 'done' || !run.claudeOpts || !t.started) return;
+    if (!this.config.learn || !project?.learn || run.status !== 'done' || !run.claudeOpts || !t.started) return;
     const reasons = learnReasons(run.learn, { followUp: run.followUp, user: run.user, text: run.said });
-    if (!reasons.length) return;
+    const queued = this.toLearn.get(key);
+    if (!reasons.length && !queued) return;
+    clearTimeout(queued?.timer);
+    const next = { t, project, run, reasons: [...new Set([...(queued?.reasons ?? []), ...reasons])], timer: null };
+    this.toLearn.set(key, next);
+    this.learnLater(key, next);
+  }
+
+  learnLater(key, queued) {
+    queued.timer = setTimeout(() => this.learnWhenQuiet(key), this.learnQuietMs);
+    queued.timer.unref?.();
+  }
+
+  // The wait is over: look back now, unless the thread got busy again (its next run ends by
+  // waiting again) or its last look back still works (this one follows it).
+  learnWhenQuiet(key) {
+    const queued = this.toLearn.get(key);
+    if (!queued || this.draining) return;
+    if (this.running.has(key) || this.waiting.includes(key) || this.pending.get(key)?.length) return this.learnLater(key, queued);
     const busy = this.learning.get(key);
     if (busy) {
-      busy.again = () => this.learnFrom(key, t, project, run);
+      busy.again = () => this.learnWhenQuiet(key);
       return;
     }
+    this.toLearn.delete(key);
+    this.lookBack(key, queued);
+  }
+
+  lookBack(key, { t, project, run, reasons }) {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), LEARN_LIMIT_MS);
     timer.unref?.();
@@ -1304,7 +1346,7 @@ export class Beckon {
       });
       const noted = res.isError ? null : learnedLine(res.text);
       this.log(`Look back at ${key}: ${res.aborted ? 'stopped' : res.isError ? `failed (${oneLine(res.stderr || res.text, 200)})` : noted ? `noted ${noted}` : 'nothing to note'}`);
-      if (noted && !this.draining) {
+      if (noted && !res.aborted) {
         const text = `:memo: Noted for next time: ${noted}`;
         await this.post(t.channel, t.threadTs, text, [{ type: 'context', elements: [{ type: 'mrkdwn', text: escapeMrkdwn(text) }] }], run.as);
       }

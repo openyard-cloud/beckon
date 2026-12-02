@@ -73,7 +73,7 @@ class EvalSlack {
 
 const idle = async (beckon) => {
   for (;;) {
-    if (!beckon.running.size && !beckon.waiting.length && !beckon.learning.size) return;
+    if (!beckon.running.size && !beckon.waiting.length && !beckon.learning.size && !beckon.toLearn.size) return;
     await new Promise((r) => setTimeout(r, 500));
   }
 };
@@ -115,6 +115,8 @@ async function episode(task, arm, trial) {
     env: { ...process.env, ...(store ? { STORE_URL: store.url } : {}), ENABLE_CLAUDEAI_MCP_SERVERS: 'false' },
     log: (l) => logLines.push(`${new Date().toISOString()} ${l}`),
     scanLeftovers: async () => ({ processes: [], containers: [], simulators: [], emulators: [] }),
+    // The scripted person answers at once, so a thread is quiet as soon as its last turn ends.
+    learnQuietMs: 3000,
     // Every claude process, with what it did and what it cost.
     runClaude: async (opts) => {
       const rec = { kind: opts.args.includes('--fork-session') ? 'lookback' : 'turn', phase: current.phase, thread: current.thread, tools: 0, errors: 0, started: Date.now() };
