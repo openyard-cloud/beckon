@@ -235,6 +235,22 @@ test('a search for the words of a rule does not ask; running them still does', (
   ]) assert.ok(bash(c, extra), c);
 });
 
+test('reading a command\'s usage does not ask; running it still does', () => {
+  for (const c of [
+    "cd apps/mobile && shorebird releases list 2>&1 | tail -20; shorebird patch --help 2>&1 | head -5; shorebird patch ios --help 2>&1 | grep -E 'track|staging'",
+    'shorebird help patch',
+    'npx wrangler deploy --help',
+    'gh pr merge --help | head',
+  ]) assert.equal(bash(c), null, c);
+  for (const c of [
+    'shorebird patch --help; shorebird patch ios --release-version 1.0.77+114',
+    'shorebird patch ios --release-version 1.0.77+114 --helpful-flag',
+    'psql -h db.prod.internal -c "drop table users"',
+    'sh -c "shorebird patch ios --help; shorebird patch ios"',
+    'shorebird patch ios $(echo --help)',
+  ]) assert.ok(bash(c), c);
+});
+
 test('a kind of command can be allowed for the rest of a thread', () => {
   const extra = [{ tool: '^Bash$', match: String.raw`\bplaywright\s+test\b`, label: 'project rule' }];
   const kind = (c, allowed) => matchRule('Bash', { command: c }, extra, [], [], allowed);
@@ -266,6 +282,19 @@ test('a SELECT calling a function the project vouches for is a read', () => {
   const tool = 'mcp__claude_ai_Supabase__execute_sql';
   assert.equal(readOnlySql(q), false, 'unknown functions ask');
   assert.equal(readOnlySql(q, ['public.is_test_account']), true);
+  // Built-in functions that only read, grouping, and names that carry a column list.
+  for (const r of [
+    "select x.emoji, encode(convert_to(x.emoji,'UTF8'),'hex') from reactions x",
+    "select c.column_name, has_column_privilege('anon','public.player_profiles',c.column_name,'SELECT') from information_schema.columns c",
+    "select has_function_privilege('anon','public.f(uuid)','execute'), pg_get_expr(d.adbin, d.adrelid) from pg_attrdef d",
+    "select sport, level, count(*) from p group by rollup(sport, level)",
+    "select width_bucket(score, 0, 100, 10), count(*) from s group by 1",
+    "with ids(id) as (select id from users), t as (select 1) select * from ids",
+    "select * from (values (1, 'a')) as t(n, s)",
+  ]) assert.equal(readOnlySql(r), true, r);
+  // The same name called later is still a call.
+  assert.equal(readOnlySql("with wipe(x) as (select 1) select wipe(1)"), false);
+  assert.equal(readOnlySql("select * from (values (1)) as t(n), lateral evil(t.n)"), false);
   assert.equal(readOnlySql(q, ['PUBLIC.IS_TEST_ACCOUNT']), true, 'names are not case sensitive');
   assert.equal(readOnlySql("select public.is_test_account(id), public.reset_all() from x", ['public.is_test_account']), false, 'other functions still ask');
   assert.equal(readOnlySql("delete from x where public.is_test_account(id)", ['public.is_test_account']), false);
