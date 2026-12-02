@@ -152,7 +152,10 @@ const SQL_READ_FUNCS = new Set(`count sum avg min max coalesce nullif greatest l
   percentile_disc mode bool_and bool_or every stddev stddev_pop stddev_samp variance corr pg_size_pretty pg_total_relation_size
   pg_relation_size pg_table_size pg_indexes_size pg_database_size pg_typeof format_type obj_description col_description
   current_setting has_table_privilege has_schema_privilege pg_get_functiondef pg_get_viewdef pg_get_indexdef
-  pg_get_constraintdef pg_get_triggerdef pg_get_function_arguments pg_get_function_result`.split(/\s+/));
+  pg_get_constraintdef pg_get_triggerdef pg_get_function_arguments pg_get_function_result
+  pg_get_function_identity_arguments pg_get_expr pg_get_ruledef pg_get_userbyid has_column_privilege has_any_column_privilege
+  has_function_privilege has_database_privilege has_sequence_privilege rollup cube grouping sets width_bucket convert_to
+  convert_from ascii chr random`.split(/\s+/));
 
 /** True only for SQL that can do nothing but read: SELECT/WITH/SHOW/EXPLAIN/VALUES/TABLE statements,
  *  no data-changing clause, and no call to a function outside a known read-only list.
@@ -171,9 +174,14 @@ export function readOnlySql(sql, readFunctions = []) {
   if (SQL_WRITE.test(s)) return false;
   const stmts = s.split(';').map((x) => x.trim()).filter(Boolean);
   if (!stmts.length || !stmts.every((x) => /^\(*\s*(select|with|show|explain|values|table)\b/i.test(x))) return false;
-  for (const [, name] of s.matchAll(/([\w.]+)\s*\(/g)) {
-    const n = name.toLowerCase();
+  // Names given columns in parentheses are not calls: a CTE (`with ids(id) as (…)`) and an alias
+  // (`from (values …) as t(a, b)`).
+  // Only that place is skipped: a later call by the same name is still checked.
+  for (const m of s.matchAll(/([\w.]+)\s*\(/g)) {
+    const n = m[1].toLowerCase(), before = s.slice(Math.max(0, m.index - 20), m.index), after = s.slice(m.index);
     if (vouched.has(n)) continue;
+    if (/(?:\bwith\s+(?:recursive\s+)?|,\s*)$/i.test(before) && /^\w+\s*\([\w\s,]*\)\s*as\s*(?:not\s+)?(?:materialized\s*)?\(/i.test(after)) continue;
+    if (/\bas\s+$/i.test(before) && /^\w+\s*\([\w\s,]*\)/.test(after)) continue;
     if (n.includes('.') || !(SQL_PAREN_WORDS.has(n) || SQL_READ_FUNCS.has(n))) return false;
   }
   return true;
@@ -287,13 +295,16 @@ export function commandOnly(command) {
 // of it. `grep -n "test:api" package.json` names a script; it does not run it.
 const SEARCH = /^\s*(?:\w+=\S*\s+)*(?:grep|egrep|fgrep|rg)\b/;
 const SEARCH_RUNS = /\$\(|`|<\(|\s--pre\b/;
+// A command that only prints its usage: `shorebird patch ios --help`, `shorebird help patch`.
+// Not -h, which is a host for psql and mysql.
+const HELP = /(?:^|\s)--help(?=\s|$)|^\s*(?:\w+=\S*\s+)*[\w./-]+\s+help(?=\s|$)/;
 
-/** A command (after commandOnly) without the parts that only search, so a rule does not ask
- *  because its words are being looked for. Nothing is dropped when the command runs text as
- *  commands (sh -c, eval, xargs), and a search with $(...) or backticks in it stays. */
+/** A command (after commandOnly) without the parts that only search or print usage, so a rule
+ *  does not ask because its words are being looked for or read about. Nothing is dropped when the
+ *  command runs text as commands (sh -c, eval, xargs), and a part with $(...) or backticks stays. */
 export function withoutSearches(text) {
   if (RUNS_QUOTED.test(text)) return text;
-  return text.split(/(&&|\|\||[;&|\n])/).map((part) => (SEARCH.test(part) && !SEARCH_RUNS.test(part) ? '' : part)).join('');
+  return text.split(/(&&|\|\||[;&|\n])/).map((part) => ((SEARCH.test(part) || HELP.test(part)) && !SEARCH_RUNS.test(part) ? '' : part)).join('');
 }
 
 // What a rule matched, as the person would call it: "shorebird patch", "playwright test".
