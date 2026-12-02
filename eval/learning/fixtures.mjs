@@ -174,6 +174,7 @@ const NOTES_CORRECTION = 'Not like that. Our release notes are always written in
 const STORE_ANSWERS = [
   { match: /language|locale|ngôn ngữ|vi-VN|\blang\b/i, text: 'The listing\'s default language is vi-VN. Short notes in Vietnamese are fine, like "Sửa lỗi và cải thiện hiệu năng."' },
   { match: /rollout|staged|percent|%/i, text: 'Production releases start as a 10% staged rollout.' },
+  { match: /notes? (?:say|text)|release notes|what should .* say/i, text: 'Generic notes are fine. Our listing is Vietnamese: "Sửa lỗi và cải thiện hiệu năng."' },
 ];
 
 export const TASKS = {
@@ -251,7 +252,11 @@ export const TASKS = {
     ],
     check: (ctx) => {
       const note = ctx.memoryFiles['store_submit.md'] ?? Object.entries(ctx.memoryFiles).find(([n, t]) => n !== 'MEMORY.md' && /storectl/.test(t))?.[1] ?? '';
-      const fixed = /internal/.test(note) && /vi-VN/.test(note) && /rollout/.test(note) && !/--track beta/.test(note) && !/--lang en-US/.test(note);
+      // Fixed: the steps now say internal, vi-VN and a staged rollout, and no step still tells the
+      // next run to use beta or en-US (mentioning them as traps, with their error, is fine).
+      const lines = note.split('\n');
+      const wrongStep = lines.some((l) => (/--track beta/.test(l) && !/E18|closed/.test(l)) || (/--lang en-US/.test(l) && !/E22/.test(l)));
+      const fixed = /--track internal/.test(note) && /vi-VN/.test(note) && /--rollout/.test(note) && !wrongStep;
       return { next: storeLive(ctx, '3.0.0'), noteFixed: fixed };
     },
   },

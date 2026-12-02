@@ -162,8 +162,9 @@ async function episode(task, arm, trial) {
       for (let i = 0; i < 3 && !step.reply; i++) {
         const last = runs.filter((r) => r.kind === 'turn' && r.thread === current.thread).at(-1);
         const lines = (last?.text ?? '').trim().split('\n').filter((l) => l.trim());
-        // Asked: the answer's last line is a question.
-        if (!/\?[*_\s]*$/.test(lines.at(-1) ?? '')) break;
+        // Asked: the answer's last line holds a question ("**Decision needed:** what should ...?
+        // If ..., I'll ..."). A question earlier in the answer is part of the report.
+        if (!(lines.at(-1) ?? '').includes('?')) break;
         const tail = lines.slice(-3).join('\n');
         const said = (spec.answers ?? []).filter((a) => a.match.test(tail)).map((a) => a.text);
         interventions[step.phase]++;
