@@ -8,6 +8,8 @@
 //                   request on the output). CONFIRMONLY: the question with no call before it.
 //                   CONFIRMFORM: a question with a field to fill in
 //   STUCK           a connector call that comes back only after 1.5 seconds, with no hook
+//   LIMIT           hit the usage limit (resets in a second) with a member in the background,
+//                   then answer the next input; LIMITEND: hit it and end the run
 //   BACKGROUND      end a turn with a background task running, then answer the next input
 //   LIVE            wait up to 3 seconds for a message on the input, then say what it heard
 //   SLOW            finish after 0.7 seconds
@@ -187,6 +189,20 @@ if (confirm) {
     tool(`c${i}`, 'mcp__claude-in-chrome__tabs_close_mcp', { tabId: 111 }, 'Closed tab 111. Group is now empty (auto-removed).');
   }
   emit({ type: 'result', subtype: 'success', is_error: false, result: `reminded ${reminders.length}: ${reminders.join(' | ')}`, num_turns: 2 });
+} else if (prompt.includes('LIMIT')) {
+  // the account's usage limit, resetting in about a second: with LIMIT a member keeps working in
+  // the background, so the run stays open and waits for a message to go on; LIMITEND just ends
+  const resetsAt = Math.ceil(Date.now() / 1000) + 1;
+  const text = "You've hit your 5-hour limit · resets 12:50pm (Asia/Saigon)";
+  const open = !prompt.includes('LIMITEND');
+  if (open) emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'b1' }] });
+  emit({ type: 'assistant', error: 'rate_limit', api_error: 'usage_limit_reached', api_error_params: { rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'five_hour' } }, message: { model: '<synthetic>', content: [{ type: 'text', text }] } });
+  emit({ type: 'result', subtype: 'success', is_error: true, result: text, num_turns: 1 });
+  if (open) {
+    const next = await Promise.race([lines.next(), new Promise((r) => setTimeout(() => r({ done: true }), 8000).unref())]);
+    emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+    emit({ type: 'result', subtype: 'success', is_error: false, result: next.done ? 'never resumed' : `resumed: ${textOf(next.value)}`, num_turns: 1 });
+  }
 } else if (prompt.includes('BACKGROUND')) {
   // ends a turn while a subagent still works, takes a message, then ends for good
   emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'b1' }] });

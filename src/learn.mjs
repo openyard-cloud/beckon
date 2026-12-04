@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import { realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 
-const PERSON = (user) => Boolean(user) && !['schedule', 'watch'].includes(String(user)) && !String(user).startsWith('agent:');
+const PERSON = (user) => Boolean(user) && !['schedule', 'watch', 'resume'].includes(String(user)) && !String(user).startsWith('agent:');
 
 // What a run did, counted from its stream of events (see trackLearning).
 export function newLearnStats() {
