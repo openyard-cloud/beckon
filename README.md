@@ -256,6 +256,40 @@ Then `/invite @beckon` to that channel.
 - **One run per incident.** An alert that comes within `cooldownMinutes` of the previous one (60 by default) gets a link to the running investigation instead of a new run. A flapping service therefore keeps one thread until it has been quiet for that long.
 - **Trust.** The alert text goes to Claude marked as data, not instructions, and the usual approvals still apply. Still, anyone who can post in the channel can start a run, so use `from` when the channel is open to others.
 
+### Customer care on Zalo (optional)
+
+beckon can answer the customers who write to your Zalo Official Account (OA), with your team watching in Slack. Each customer gets a thread in a desk channel. Their messages show there under their Zalo name, and an agent answers them on Zalo straight away from a folder of customer-care notes you write (prices, hours, how to book, policies). Each answer also shows in the thread.
+
+```jsonc
+"zalo": {
+  "channel": "#zalo-desk",                // one thread per customer
+  "project": "shop",                      // a project in this config, for its model and settings
+  "knowledge": "~/shop-support",          // the only folder the agent reads
+  "business": "Shop",                     // the name customers know you by
+  "notify": ["U0123ABC"],                 // who is tagged when a customer needs a person (default: users)
+  "quietMinutes": 120,                    // quiet with a customer after someone answers in the OA's own chat
+  "newThreadDays": 7,                     // a customer back after this many quiet days gets a new thread
+  "instructions": "..."                   // optional: more for the agent's prompt
+}
+```
+
+**In the thread.** Whatever the team writes there is guidance for the agent ("weekend price is 150k now"); its answer stays in Slack. `send: ...` (or `gửi: ...`) sends the rest to the customer as written. `pause` (`dừng`) stops the agent answering this customer, and `resume` (`tiếp`) starts it again. The agent ends an answer with a `FOR THE TEAM:` line when something needs a person: a refund, a complaint, a specific booking. beckon takes that line out of the customer's message and posts it in the thread, tagging `notify`. Someone answering in the OA's own chat (oa.zalo.me) shows in the thread, and the agent leaves that customer to them for `quietMinutes`.
+
+**Customers are strangers**, so the desk agent is boxed in. It runs in the `knowledge` folder with only Read, Grep and Glob, which reach nothing outside it. It has no shell, no MCP servers or claude.ai connectors, no browser, no hooks and no memory notes. It runs on a system prompt of its own instead of Claude Code's.
+
+**Setting it up.**
+
+1. Zalo sends events to a webhook, which the relay receives (the secret handoff's `secretRelay`). Deploy `relay/`, then set the app's webhook URL on developers.zalo.me to `https://<relay>/zalo` and turn on the `user_send_*` and `oa_send_*` events. Zalo asks you to verify the relay's domain. Use a DNS TXT record, or set `ZALO_VERIFY_FILE` and `ZALO_VERIFY_HTML` (the file Zalo gives you) or `ZALO_VERIFY_META` on the relay with `wrangler secret put`. The relay answers Zalo at once and keeps each event until beckon takes it, for up to 7 days while the Mac is away. With `ZALO_OA_SECRET` set on the relay too, it keeps only events Zalo signed.
+2. Give beckon the keys. Each comes on the command's input, so it can come from your phone through `beckon-secret --run 'beckon zalo set <key>'`:
+   - `app-id` and `app-secret`: the app's settings.
+   - `oa-secret`: the OA secret key in the webhook settings, which signs every event.
+   - `refresh-token`: from API Explorer, with "OA Access Token" for your OA.
+
+   They are kept in `~/.beckon/zalo.json` (mode 600). A refresh token lasts 3 months and every refresh replaces it; beckon keeps the newest. `beckon zalo status` says which keys are set (never their values) and whether the token works.
+3. Add `zalo` to the config, invite beckon to the desk channel, and restart beckon.
+
+Zalo lets an OA answer a customer for free within 48 hours of their last message, and at a small fee up to 7 days after it; after that it cannot. The agent answers at once, so it stays inside that window. Your OA's package must include the Open API.
+
 ## Approvals
 
 Three kinds of requests come to Slack:

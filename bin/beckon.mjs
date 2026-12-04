@@ -18,6 +18,9 @@ Usage:
   beckon service restart      restart after running tasks finish
   beckon service uninstall
   beckon service status
+  beckon zalo set <key>       store a Zalo OA key, read from the input (app-id, app-secret,
+                              oa-secret, refresh-token); for example through beckon-secret --run
+  beckon zalo status          which Zalo keys are set (never their values) and whether the token works
 
 Options for "service install":
   --no-caffeinate             macOS: let the Mac sleep while beckon runs
@@ -106,6 +109,34 @@ Next (or run "beckon init" in a terminal to be guided through these):
         console.log(`Stopped and removed ${file}`);
       } else if (sub === 'status') {
         console.log(await service.serviceStatus());
+      } else {
+        console.log(HELP);
+        process.exitCode = 1;
+      }
+      return;
+    }
+    case 'zalo': {
+      const { setKey, ZaloOA, ZALO_KEYS } = await import('../src/zalo.mjs');
+      const file = `${homePaths(beckonHome()).home}/zalo.json`;
+      if (sub === 'set' && rest[0]) {
+        // The value comes on the input only, never as an argument (which other programs can see).
+        let value = '';
+        for await (const chunk of process.stdin) value += chunk;
+        const missing = setKey(file, rest[0], value);
+        console.log(`Saved ${rest[0]}.${missing.length ? ` Still missing: ${missing.join(', ')}.` : ' All Zalo keys are set.'}`);
+      } else if (sub === 'status') {
+        const oa = new ZaloOA({ file });
+        const missing = oa.missing();
+        console.log(Object.keys(ZALO_KEYS).map((k) => `${k}: ${missing.includes(k) ? 'missing' : 'set'}`).join('\n'));
+        if (!missing.filter((k) => k !== 'oa-secret').length) {
+          try {
+            await oa.token();
+            console.log('OA access token: works');
+          } catch (e) {
+            console.log(`OA access token: ${e.message}`);
+            process.exitCode = 1;
+          }
+        }
       } else {
         console.log(HELP);
         process.exitCode = 1;

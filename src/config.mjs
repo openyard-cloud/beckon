@@ -253,11 +253,53 @@ export function validateConfig(raw) {
     claudePath: typeof raw.claudePath === 'string' ? expandHome(raw.claudePath) : 'claude',
     allowApiKey: raw.allowApiKey === true,
     secretRelay: secretRelayConfig(raw.secretRelay, errors),
+    zalo: zaloConfig(raw.zalo, projects, errors),
   };
+  if (config.zalo && !config.secretRelay) errors.push('zalo: needs secretRelay, which receives the Zalo webhook');
   return { config, errors };
 }
 
 export const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/i;
+
+// Customer care on a Zalo Official Account (src/desk.mjs): each person who writes to the OA gets
+// a thread in `channel`, and an agent that reads only the `knowledge` folder answers them.
+function zaloConfig(raw, projects, errors) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object') {
+    errors.push('zalo: an object like { "channel": "#zalo-cskh", "project": "shop", "knowledge": "~/shop/support" }');
+    return null;
+  }
+  for (const key of ['channel', 'project', 'knowledge']) {
+    if (typeof raw[key] !== 'string' || !raw[key]) errors.push(`zalo.${key}: required`);
+  }
+  if (raw.project && !projects[raw.project]) errors.push(`zalo.project: "${raw.project}" is not one of the projects`);
+  const knowledge = typeof raw.knowledge === 'string' && raw.knowledge ? expandHome(raw.knowledge) : null;
+  if (knowledge && !existsSync(knowledge)) errors.push(`zalo.knowledge: the folder ${knowledge} does not exist`);
+  if (raw.notify !== undefined && !isStringArray(raw.notify)) errors.push('zalo.notify: a list of Slack member IDs');
+  for (const key of ['business', 'instructions', 'model']) {
+    if (raw[key] !== undefined && typeof raw[key] !== 'string') errors.push(`zalo.${key}: must be a string`);
+  }
+  const minutes = (key, def, max) => {
+    const v = raw[key] ?? def;
+    if (!Number.isFinite(v) || v < 0 || v > max) errors.push(`zalo.${key}: a number from 0 to ${max}`);
+    return v;
+  };
+  return {
+    channel: raw.channel,
+    project: raw.project,
+    knowledge,
+    // The name customers know the business by, in the agent's prompt.
+    business: typeof raw.business === 'string' && raw.business ? raw.business : raw.project,
+    instructions: typeof raw.instructions === 'string' ? raw.instructions : null,
+    model: typeof raw.model === 'string' && raw.model ? raw.model : null,
+    notify: isStringArray(raw.notify) ? raw.notify : null,
+    // After someone answers a customer by hand in the OA's own chat, beckon stays quiet with that
+    // customer this long.
+    quietMinutes: minutes('quietMinutes', 120, 7 * 1440),
+    // A customer writing again after this many quiet days starts a new thread (and conversation).
+    newThreadDays: minutes('newThreadDays', 7, 365),
+  };
+}
 const AGENT_ICONS = { pm: ':clipboard:', dev: ':hammer_and_wrench:', designer: ':art:', design: ':art:', qa: ':mag:' };
 
 // A project's agents: the roles a task can be given to, like pm, dev, designer and qa. Each runs

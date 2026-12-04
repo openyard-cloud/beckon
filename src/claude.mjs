@@ -19,7 +19,7 @@ export function hookSettings({ nodePath, hookScript, timeoutSeconds, contextWind
   };
 }
 
-export function claudeArgs({ sessionId, resume, fork = false, model, permissionMode, settings, appendPrompt, name, mcpConfig, agent, agents = null, pluginDirs = [] }) {
+export function claudeArgs({ sessionId, resume, fork = false, model, permissionMode, settings, appendPrompt, systemPrompt = null, tools = null, strictMcp = false, noChrome = false, name, mcpConfig, agent, agents = null, pluginDirs = [] }) {
   // Input as stream-json too: messages written to stdin while the run works reach it mid-turn.
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json'];
   if (resume) {
@@ -43,6 +43,12 @@ export function claudeArgs({ sessionId, resume, fork = false, model, permissionM
   if (settings) args.push('--settings', JSON.stringify(settings));
   // Extra MCP servers for this project's runs only, such as screen control, on top of the user's own.
   if (mcpConfig) args.push('--mcp-config', mcpConfig);
+  // A run boxed in (the Zalo desk): only these built-in tools, no MCP server it was not given,
+  // no browser, and a system prompt of its own instead of Claude Code's.
+  if (tools !== null) args.push('--tools', tools);
+  if (strictMcp) args.push('--strict-mcp-config');
+  if (noChrome) args.push('--no-chrome');
+  if (systemPrompt) args.push('--system-prompt', systemPrompt);
   if (appendPrompt) args.push('--append-system-prompt', appendPrompt);
   return args;
 }

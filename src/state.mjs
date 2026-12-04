@@ -6,11 +6,11 @@ import { dirname } from 'node:path';
 export class StateStore {
   constructor(file) {
     this.file = file;
-    this.data = { threads: {}, schedules: {}, watches: {}, connections: {}, account: null };
+    this.data = { threads: {}, schedules: {}, watches: {}, connections: {}, account: null, zalo: { customers: {}, seen: [] } };
     if (file && existsSync(file)) {
       try {
         const loaded = JSON.parse(readFileSync(file, 'utf8'));
-        this.data = { threads: loaded.threads ?? {}, schedules: loaded.schedules ?? {}, watches: loaded.watches ?? {}, connections: Array.isArray(loaded.connections?.servers) ? loaded.connections : {}, account: loaded.account ?? null };
+        this.data = { threads: loaded.threads ?? {}, schedules: loaded.schedules ?? {}, watches: loaded.watches ?? {}, connections: Array.isArray(loaded.connections?.servers) ? loaded.connections : {}, account: loaded.account ?? null, zalo: { customers: loaded.zalo?.customers ?? {}, seen: Array.isArray(loaded.zalo?.seen) ? loaded.zalo.seen : [] } };
       } catch {
         renameSync(file, `${file}.broken-${Date.now()}`);
       }
@@ -45,6 +45,11 @@ export class StateStore {
 
   set account(v) {
     this.data.account = v;
+  }
+
+  // Customer care on Zalo (desk.mjs): each customer's thread, and the message ids already taken.
+  get zalo() {
+    return this.data.zalo;
   }
 
   save() {
