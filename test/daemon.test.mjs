@@ -1436,3 +1436,48 @@ test('a correction that lands while the last look back still works is looked at 
   await new Promise((r) => setTimeout(r, 1000));
   assert.equal(claudeRuns().filter((r) => r.lookBack).length, before, 'the stopped look back never got to write');
 });
+
+test('a run that hits the usage limit says so, and goes on in the same run once the limit resets', async () => {
+  const { beckon, slack, claudeRuns, close } = await setup({ beckonOptions: { limitGraceMs: 50 } });
+  const first = mention('LIMIT');
+  await beckon.handleEvent(first);
+  await waitFor(() => slack.texts().some((x) => /hit its 5-hour usage limit/.test(x)));
+  assert.ok(beckon.limit, 'the limit holds');
+  assert.ok(beckon.state.threads[Object.keys(beckon.state.threads)[0]].limited, 'the thread is marked, for a restart');
+  await waitFor(() => slack.texts().some((x) => x.startsWith('resumed: The Claude usage limit that stopped this work has reset')), { timeout: 8000 });
+  await waitFor(() => beckon.running.size === 0);
+  assert.equal(claudeRuns().length, 1, 'the open run went on; no new one');
+  assert.equal(beckon.limit, null);
+  assert.ok(!Object.values(beckon.state.threads).some((t) => t.limited));
+  assert.ok(!slack.texts().some((x) => /^You've hit your/.test(x)), 'the raw limit message is not posted');
+  await close();
+});
+
+test('a run the usage limit ended gets a new turn after the reset, and new work waits for it', async () => {
+  const { beckon, slack, claudeRuns, close } = await setup({ beckonOptions: { limitGraceMs: 50 } });
+  await beckon.handleEvent(mention('LIMITEND'));
+  await waitFor(() => beckon.limit && beckon.running.size === 0);
+  assert.ok(slack.texts().some((x) => /^Paused by the Claude 5-hour usage limit\. This thread continues on its own at/.test(x)));
+  await beckon.handleEvent(mention('hello while limited'));
+  await waitFor(() => slack.texts().some((x) => /Waiting for the Claude 5-hour usage limit to reset/.test(x)));
+  assert.equal(claudeRuns().length, 1, 'nothing starts while the limit holds');
+  await waitFor(() => slack.texts().includes('echo: hello while limited') && slack.texts().some((x) => x.startsWith('echo: The Claude usage limit that stopped')), { timeout: 8000 });
+  const runs = claudeRuns().filter((r) => r.argv);
+  assert.equal(runs.length, 3);
+  const sid = runs[0].argv[runs[0].argv.indexOf('--session-id') + 1];
+  assert.ok(runs.some((r) => r.argv[r.argv.indexOf('--resume') + 1] === sid), 'the limited thread resumes its own conversation');
+  await close();
+});
+
+test('a beckon that restarts during the limit continues the stopped thread after the reset', async () => {
+  const { beckon, slack, state, claudeRuns, close } = await setup({ beckonOptions: { limitGraceMs: 50 } });
+  await beckon.handleEvent(mention('LIMITEND'));
+  await waitFor(() => beckon.limit && beckon.running.size === 0);
+  await close();
+  const again = new Beckon({ ...beckon, config: beckon.config, slack, state, limitGraceMs: 50 });
+  await again.start({ hook: beckon.hook, background: false });
+  assert.ok(again.limit, 'the limit is read back from the threads');
+  await waitFor(() => slack.texts().some((x) => x.startsWith('echo: The Claude usage limit that stopped')), { timeout: 8000 });
+  assert.equal(claudeRuns().filter((r) => r.argv).length, 2);
+  await again.stopAll();
+});

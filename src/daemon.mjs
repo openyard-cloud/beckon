@@ -18,6 +18,7 @@ import { parseCron, cronMatches, minuteKey } from './cron.mjs';
 import { isTelegram } from './telegram.mjs';
 import { slackFiles, withFiles, shrinkImage as defaultShrinkImage } from './images.mjs';
 import { newLearnStats, trackLearning, learnReasons, learnPrompt, learnDecision, learnedLine, memoryDirs, PERSON_USER } from './learn.mjs';
+import { limitHit, limitName, resetTime } from './limit.mjs';
 
 const REFRESH_MS = 2000;
 const TICK_MS = 15_000;
@@ -47,6 +48,11 @@ const LEARN_SUFFIX = '#learn';
 const LEARN_LIMIT_MS = 10 * 60_000;
 // How long a thread stays quiet (no message, no run) before its turns are looked back at, once.
 const LEARN_QUIET_MS = 10 * 60_000;
+// After the account's usage limit resets, how long beckon waits before it continues the work the
+// limit stopped; and when Claude did not say when the limit resets, when to try again.
+const LIMIT_GRACE_MS = 60_000;
+const LIMIT_RETRY_MS = 30 * 60_000;
+const RESUME_TEXT = 'The Claude usage limit that stopped this work has reset. Continue from where it stopped: start again each team member whose task ended with the limit error, telling it what it had already done (its changes are in this worktree), and finish what was asked.';
 const connectorOf = (tool) => /^mcp__(.+?)__/.exec(String(tool))?.[1].replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase() ?? null;
 const PROJECT_PREFIX = /^([a-z0-9][a-z0-9._-]*):\s*/i;
 const AGENT_TAG = /^@([a-z0-9][a-z0-9_-]*)\b[:,]?\s*/i;
@@ -182,8 +188,9 @@ export class Beckon {
     readAccount = defaultReadAccount,
     shrinkImage = defaultShrinkImage,
     learnQuietMs = LEARN_QUIET_MS,
+    limitGraceMs = LIMIT_GRACE_MS,
   }) {
-    Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount, shrinkImage, learnQuietMs });
+    Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount, shrinkImage, learnQuietMs, limitGraceMs });
     this.configText = null;
     this.hook = null;
     this.botUserId = null;
@@ -204,6 +211,10 @@ export class Beckon {
     this.crons = [];
     this.warnedApiKey = false;
     this.draining = false;
+    // The account's usage limit while it holds: { until, exact, kind } (see onLimit).
+    this.limit = null;
+    this.limitTimer = null;
+    this.limitWaits = new Set();
   }
 
   async start({ hook, background = true } = {}) {
@@ -215,6 +226,12 @@ export class Beckon {
     this.teamId = auth.team_id ?? null;
     await this.resolveChannels();
     this.loadSchedules();
+    // Work a usage limit stopped before beckon restarted continues when the limit resets.
+    const limited = Object.values(this.state.threads).map((t) => t.limited).filter(Boolean);
+    if (limited.length) {
+      this.limit = { until: Math.max(...limited), exact: true, kind: null };
+      this.armResume();
+    }
     if (background) {
       this.timers.push(setInterval(() => this.tick().catch((e) => this.log(`Schedule check failed: ${e.message}`)), TICK_MS));
       this.timers.push(setInterval(() => this.checkSteps().catch((e) => this.log(`Long step check failed: ${e.message}`)), TICK_MS));
@@ -289,6 +306,7 @@ export class Beckon {
     this.draining = true;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    clearTimeout(this.limitTimer);
     for (const [key, run] of this.running) {
       run.stoppedBy = 'shutdown';
       run.abort.abort();
@@ -922,15 +940,21 @@ export class Beckon {
 
   schedule(key, ts) {
     if (this.running.has(key) || this.waiting.includes(key)) return;
-    if (this.running.size >= this.config.maxParallel) {
+    if (this.limit || this.running.size >= this.config.maxParallel) {
       this.waiting.push(key);
       const t = this.state.threads[key];
+      // While the usage limit holds, a run would stop at its first step: it waits, and says so once.
+      if (this.limit && !this.limitWaits.has(key)) {
+        this.limitWaits.add(key);
+        this.post(t.channel, t.threadTs, `:hourglass_flowing_sand: Waiting for the Claude ${this.limitLabel()} to reset at ${resetTime(this.limit.until, this.now())}. This starts on its own then.`, undefined, this.agentOf(t, this.config.projects[t.project])).catch((e) => this.log(`Could not post in ${key}: ${e.message}`));
+      }
       return this.react(t.channel, ts ?? t.threadTs, 'hourglass_flowing_sand');
     }
     this.runTurn(key).catch((e) => this.log(`Turn in ${key} failed: ${e.stack ?? e.message}`));
   }
 
   drain() {
+    if (this.limit) return;
     while (this.waiting.length && this.running.size < this.config.maxParallel) {
       const key = this.waiting.shift();
       if (this.pending.get(key)?.length) this.runTurn(key).catch((e) => this.log(`Turn in ${key} failed: ${e.stack ?? e.message}`));
@@ -939,7 +963,7 @@ export class Beckon {
 
   systemPrompt(t, project, user, ref) {
     const lines = [
-      `You are working through beckon: this request came from Slack${user === 'watch' ? ', from an alert in a channel beckon watches' : String(user).startsWith('agent:') ? `, from the project's ${user.slice(6)} agent, which handed this thread to you; its message is above in the conversation` : user && user !== 'schedule' ? `, from <@${user}>` : ' on a schedule'}, and your final message is posted back to the Slack thread as markdown.`,
+      `You are working through beckon: this request came from Slack${user === 'watch' ? ', from an alert in a channel beckon watches' : user === 'resume' ? ': beckon continues the work of this thread, which the Claude usage limit stopped' : String(user).startsWith('agent:') ? `, from the project's ${user.slice(6)} agent, which handed this thread to you; its message is above in the conversation` : user && user !== 'schedule' ? `, from <@${user}>` : ' on a schedule'}, and your final message is posted back to the Slack thread as markdown.`,
       '- Start the final message with one sentence that sums up what you did or found, on its own line. Then add details only if they help: links to what you opened (pull requests, deploys) and anything that needs a decision. Keep it short.',
       '- Ask the person as little as possible. Decide yourself what the request, the repository and its notes already settle, and what a careful engineer on the team would decide alone (names, approach, which checks to run, the next step of the work), and say in the report what you chose. Ask only for what is really the person\'s: product or design direction, spending money, and choices between options with real trade-offs. Do not end with offers such as "do you want me to ...": if the next step is part of what was asked, do it; otherwise mention it in one line or leave it out.',
       '- Nobody answers questions during a run, so if you need a decision, end the turn and ask one question at most, with the option you recommend; the answer arrives as the next message. People can still add messages to the thread while you work: they reach you as new user messages, and you take them into account right away (a person saying to stop, wrap up or change course comes first).',
@@ -1071,6 +1095,10 @@ export class Beckon {
       if (res.aborted) {
         const who = run.stoppedBy && run.stoppedBy !== 'shutdown' ? ` by <@${run.stoppedBy}>` : run.stoppedBy === 'shutdown' ? ' because beckon shut down' : '';
         run.reply = `Stopped${who}. Reply in this thread to continue from here.`;
+      } else if (run.limitNoticed && t.limited) {
+        // The notice went out when the limit hit; this is the run's last word until it resets.
+        run.status = 'failed';
+        run.reply = `Paused by the Claude ${this.limitLabel()}. This thread continues on its own at ${resetTime(t.limited, this.now())}.`;
       } else if (res.text) {
         run.reply = res.text;
       } else if (res.isError) {
@@ -1157,6 +1185,11 @@ export class Beckon {
       signal: run.abort.signal,
       onInput: (send) => { run.send = send; },
       onEvent: (e) => {
+        const hit = limitHit(e, this.now());
+        if (hit) {
+          run.heard = false; // the "answer" is only the limit's message, which onLimit says better
+          this.onLimit(key, t, run, hit, agent);
+        }
         // An answer to a message sent during the run, while subagents or a background command
         // still work: post it now, unless the run ends in the next seconds and posts it as its
         // reply anyway. A run waiting for a button or a secret is still running.
@@ -1283,6 +1316,71 @@ export class Beckon {
     }
   }
 
+  // The account hit its usage limit (see limit.mjs): every run stops at its next request until
+  // the limit resets, the lead and its members alike. The thread hears it at once, with when it
+  // resets; the thread is marked (t.limited, kept across restarts) and continues on its own a
+  // minute after the reset: the run that is still open (members in the background keep it open)
+  // gets a message to go on, a run that ended gets a new turn. New runs wait meanwhile.
+  onLimit(key, t, run, hit, as) {
+    const now = this.now();
+    const held = this.limit;
+    const first = !held;
+    // The API's own reset time wins over one read from the words of a message (to the minute,
+    // and a guess when it has no date); with neither, beckon tries again after a while.
+    const said = hit.resetsAt ? Math.max(hit.resetsAt, now) : null;
+    if (!held) this.limit = { until: said ?? now + LIMIT_RETRY_MS, exact: Boolean(hit.exact), kind: hit.kind ?? null };
+    else if (hit.exact) this.limit = { until: held.exact ? Math.max(held.until, said) : said, exact: true, kind: hit.kind ?? held.kind };
+    if (first || t.limited !== this.limit.until) {
+      t.limited = this.limit.until;
+      this.state.save();
+      this.armResume();
+    }
+    if (first) this.log(`Claude ${this.limitLabel()} hit in ${key}; work continues after ${new Date(this.limit.until).toISOString()}`);
+    if (run.limitNoticed) return;
+    run.limitNoticed = true;
+    const at = resetTime(this.limit.until, now);
+    run.progress.addTask('usage-limit', `Claude ${this.limitLabel()} reached; continues at ${at}`, 'error');
+    this.refresh(key);
+    this.post(t.channel, t.threadTs, `:hourglass_flowing_sand: The Claude account hit its ${this.limitLabel()}, so the work here stopped where it was. The limit resets at ${at}, and this thread continues on its own then.`, undefined, as)
+      .catch((e) => this.log(`Could not post in ${key}: ${e.message}`));
+  }
+
+  limitLabel() {
+    const name = limitName(this.limit?.kind);
+    return name ? `${name} usage limit` : 'usage limit';
+  }
+
+  armResume() {
+    clearTimeout(this.limitTimer);
+    if (!this.limit || this.draining) return;
+    // A timer runs late when the Mac sleeps, so tick checks too.
+    this.limitTimer = setTimeout(() => this.resumeAfterLimit(), Math.max(0, this.limit.until - this.now()) + this.limitGraceMs);
+    this.limitTimer.unref?.();
+  }
+
+  resumeAfterLimit() {
+    if (!this.limit || this.draining) return;
+    if (this.now() < this.limit.until + this.limitGraceMs) return this.armResume();
+    this.log('The Claude usage limit has reset; continuing the work it stopped');
+    this.limit = null;
+    clearTimeout(this.limitTimer);
+    this.limitWaits.clear();
+    for (const [key, t] of Object.entries(this.state.threads)) {
+      if (!t.limited) continue;
+      delete t.limited;
+      const run = this.running.get(key);
+      if (run?.send?.(RESUME_TEXT)) {
+        run.limitNoticed = false;
+        run.progress.setTask('usage-limit', 'complete', 'the limit reset; continuing');
+        this.refresh(key);
+        continue;
+      }
+      this.enqueue(key, { text: RESUME_TEXT, user: 'resume' });
+    }
+    this.state.save();
+    this.drain();
+  }
+
   // After a run that had to ask, was corrected or found its way by trial and error: a copy of its
   // conversation is asked what the next run should know, and saves it in the project's memory
   // (see learn.mjs). It waits until the thread has been quiet for learnQuietMs, so a conversation
@@ -1313,7 +1411,7 @@ export class Beckon {
   learnWhenQuiet(key) {
     const queued = this.toLearn.get(key);
     if (!queued || this.draining) return;
-    if (this.running.has(key) || this.waiting.includes(key) || this.pending.get(key)?.length) return this.learnLater(key, queued);
+    if (this.limit || this.running.has(key) || this.waiting.includes(key) || this.pending.get(key)?.length) return this.learnLater(key, queued);
     const busy = this.learning.get(key);
     if (busy) {
       busy.again = () => this.learnWhenQuiet(key);
@@ -2003,6 +2101,7 @@ export class Beckon {
   // ---- schedules and cleanup ----
 
   async tick(date = new Date(this.now())) {
+    if (this.limit && this.now() >= this.limit.until + this.limitGraceMs) this.resumeAfterLimit();
     for (const s of this.crons) {
       if (!cronMatches(s.parsed, date, s.timezone)) continue;
       const mk = minuteKey(date, s.timezone);
