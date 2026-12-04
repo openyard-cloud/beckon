@@ -1481,3 +1481,25 @@ test('a beckon that restarts during the limit continues the stopped thread after
   assert.equal(claudeRuns().filter((r) => r.argv).length, 2);
   await again.stopAll();
 });
+
+test('a member waiting on its own background work stays lit, and keeps its one line when it goes on', async () => {
+  const { beckon, state, done, close } = await setup({
+    config: { projects: { proj: { path: '/tmp', channels: ['#proj'], agents: { pm: {}, qa: {} }, defaultAgent: 'pm', lead: 'pm' } } },
+  });
+  try {
+    await beckon.handleEvent(mention('WAITMEMBER run the suite'));
+    const key = await waitFor(() => Object.keys(state.threads)[0]);
+    await waitFor(() => /waiting for its own background work/.test(beckon.running.get(key)?.progress.byId.get('tu-w')?.output ?? ''));
+    const waiting = state.threads[key].team;
+    assert.equal(waiting.length, 1);
+    assert.equal(waiting[0].status, 'working', 'not ticked off while it waits');
+    assert.equal(waiting[0].endedAt, null);
+    await done();
+    const team = state.threads[key].team;
+    assert.equal(team.length, 1, 'going on after the wait is the same task, not a new line');
+    assert.equal(team[0].status, 'done');
+    assert.match(team[0].report, /Suite passes: 994 of 994/);
+  } finally {
+    await close();
+  }
+});

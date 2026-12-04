@@ -1510,6 +1510,14 @@ export class Beckon {
     if (e.type === 'system' && e.subtype === 'task_started' && e.subagent_type && e.tool_use_id) {
       const agent = Object.values(project?.agents ?? {}).find((a) => a.agent === e.subagent_type || a.name === e.subagent_type);
       if (!agent) return;
+      // A member that waited on its own background work (a test suite, a build) goes on with the
+      // same task once that work is done: the same line and record, not a new one.
+      const known = this.subOf(run, e);
+      if (known?.waiting) {
+        this.memberWorking(key, run, known, null);
+        run.subs.set(e.tool_use_id, known);
+        return;
+      }
       const sub = { agent, description: e.description || e.subagent_type, taskId: e.task_id ?? null, text: '' };
       run.subs.set(e.tool_use_id, sub);
       // In Slack, a line on the lead's progress card; the full record goes to beckon desktop.
@@ -1551,8 +1559,14 @@ export class Beckon {
       }
       return;
     }
-    if (e.type === 'system' && e.subtype === 'task_notification' && run.subs.has(e.tool_use_id)) {
-      const sub = run.subs.get(e.tool_use_id);
+    if (e.type === 'system' && e.subtype === 'task_notification' && this.subOf(run, e)) {
+      const sub = this.subOf(run, e);
+      // "Completed" also stands for a member that ended its turn to wait on its own background
+      // work (or on members it started): it still works, and a later notification ends it.
+      if (e.status === 'completed' && (e.waiting_on_agents || /\bis waiting on its own background work\b/i.test(e.summary ?? ''))) {
+        return this.memberWorking(key, run, sub, 'waiting for its own background work (tests, a build)');
+      }
+      sub.waiting = false;
       sub.status = e.status;
       // The member's own transcript has its last words, whatever way they come back.
       if (!sub.final && e.output_file) {
@@ -1560,9 +1574,28 @@ export class Beckon {
         if (last) { sub.text = last; sub.final = true; }
       }
       if (sub.final) return this.subagentDone(key, run, sub);
-      const timer = setTimeout(() => this.subagentDone(key, run, sub), 10_000);
+      const timer = setTimeout(() => { if (!sub.waiting) this.subagentDone(key, run, sub); }, 10_000);
       timer.unref?.();
     }
+  }
+
+  // The member a task event is about: by its Agent tool call, or by its task id (a notification
+  // after the member woke up again may come without the call).
+  subOf(run, e) {
+    if (e.tool_use_id && run.subs?.has(e.tool_use_id)) return run.subs.get(e.tool_use_id);
+    return e.task_id ? [...(run.subs?.values() ?? [])].find((s) => s.taskId === e.task_id) ?? null : null;
+  }
+
+  // A member still at work: waiting on its background work (note), or going on after it. Its
+  // line stays lit, also when an earlier notification had ticked it off.
+  memberWorking(key, run, sub, note) {
+    Object.assign(sub, { waiting: Boolean(note), done: false, final: false, status: null });
+    run.progress.setTask(sub.record?.id, 'in_progress', note ?? null);
+    if (sub.record && (sub.record.status !== 'working' || sub.record.endedAt)) {
+      Object.assign(sub.record, { status: 'working', endedAt: null });
+      this.state.save();
+    }
+    this.refresh(key);
   }
 
   // A member finished: its line on the progress card is ticked off with the report's first line,
