@@ -20,6 +20,7 @@
 //   ATTACH:<file>   send a file to the thread with bin/beckon-attach.mjs and report the result
 //   SECRETRUN       ask beckon for a value for a command (--file --run) and report its output
 //   SUBAGENTS       as the lead: start dev and qa as subagents, then report
+//   WAITMEMBER      as the lead: a member waits on its own background work, then reports
 //   TEAMPLAN        as pm: assign dev and qa; once they have finished, report
 //   PINGPONG        answer as the --agent, then tag the other of dev and qa with PINGPONG
 //   FLAKY           a command fails, then the same command works
@@ -244,6 +245,15 @@ if (confirm) {
     emit({ type: 'system', subtype: 'task_notification', tool_use_id: 'tu-qa', status: 'completed' });
     // qa ran in the foreground: its report is the Agent tool result, framed and indented
     emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-qa', content: [{ type: 'text', text: '[Subagent hand-back] The text below is the final report. The report follows:\n  Checked: 3 of 3 pass.\n\n  - login ok\nagentId: abc\n<usage>subagent_tokens: 1</usage>' }] }] } });
+  }
+  if (/WAITMEMBER/.test(prompt)) {
+    // a member that ends its turn to wait on its own test run, then goes on and reports
+    emit({ type: 'system', subtype: 'task_started', tool_use_id: 'tu-w', task_id: 'task-w', subagent_type: 'qa', description: 'Run the suite', is_backgrounded: true });
+    emit({ type: 'system', subtype: 'task_notification', tool_use_id: 'tu-w', task_id: 'task-w', status: 'completed', summary: 'Agent "Run the suite" is waiting on its own background work' });
+    await new Promise((r) => setTimeout(r, 1500));
+    emit({ type: 'system', subtype: 'task_started', tool_use_id: 'tu-w', task_id: 'task-w', subagent_type: 'qa', description: 'Run the suite', is_backgrounded: true });
+    emit({ type: 'user', message: { role: 'user', content: 'Another Claude session sent a message:\n<agent-message from="task-w">\n[Subagent hand-back] The report follows:\n  Suite passes: 994 of 994.\nagentId: task-w\n</agent-message>' } });
+    emit({ type: 'system', subtype: 'task_notification', task_id: 'task-w', status: 'completed', summary: 'Agent "Run the suite" completed' });
   }
   const lead = /SUBAGENTS/.test(prompt) ? 'Team done: page built and checked.' : me === 'pm' && /have finished/.test(prompt) ? 'All done, checked.' : me === 'pm' && /TEAMPLAN/.test(prompt) ? 'Plan:\n@dev build it\nwith care\n\n@qa check it' : null;
   const result = lead ?? (/PINGPONG/.test(prompt) ? `done by ${me}\n@${me === 'qa' ? 'dev' : 'qa'} PINGPONG` : `echo: ${prompt.trim()}`);
