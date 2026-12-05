@@ -1521,6 +1521,10 @@ test('a project with a wiki: the run reads it without asking and is told to star
   const prompt = run.argv[run.argv.indexOf('--append-system-prompt') + 1];
   assert.ok(prompt.includes(`code wiki at ${wiki} (wiki commit abcdef1)`));
   assert.ok(prompt.includes(join(wiki, 'index.md')));
+  assert.ok(prompt.includes('subagent_type "wiki-guide"'));
+  const agents = JSON.parse(run.argv[run.argv.indexOf('--agents') + 1]);
+  assert.deepEqual(agents['wiki-guide'].tools, ['Read', 'Grep', 'Glob']);
+  assert.ok(agents['wiki-guide'].prompt.includes(wiki));
   const t = Object.values(beckon.state.threads)[0];
   const { allowed } = beckon.scopeOf(t, beckon.config.projects.proj);
   assert.ok(allowed.includes(wiki), 'reading the wiki does not ask for the Allow button');
@@ -1548,5 +1552,6 @@ test('a project without a wiki runs as before', async () => {
   await done();
   assert.equal(called, false);
   assert.ok(!claudeRuns()[0].argv.includes('--add-dir'));
+  assert.ok(!claudeRuns()[0].argv.includes('--agents'));
   await close();
 });

@@ -14,7 +14,7 @@ import { slackToPlain, commandText, chunkMarkdown, oneLine, duration } from './t
 import { matchRule, inputText, outsideArea } from './policy.mjs';
 import { claudeArgs, hookSettings, runClaude as defaultRunClaude, childEnv } from './claude.mjs';
 import { ensureWorktree as defaultEnsureWorktree, removeWorktree as defaultRemoveWorktree } from './worktree.mjs';
-import { syncWiki as defaultSyncWiki, wikiDir, wikiPrompt } from './wiki.mjs';
+import { syncWiki as defaultSyncWiki, wikiDir, wikiPrompt, wikiAgent, WIKI_AGENT } from './wiki.mjs';
 import { parseCron, cronMatches, minuteKey } from './cron.mjs';
 import { isTelegram } from './telegram.mjs';
 import { slackFiles, withFiles, shrinkImage as defaultShrinkImage } from './images.mjs';
@@ -1181,6 +1181,8 @@ export class Beckon {
     for (const a of agent && project.lead === agent.name ? Object.values(project.agents) : agent ? [agent] : []) {
       if (a.prompt) defined[a.agent] = { description: a.description || a.name, prompt: a.prompt, ...(a.model ? { model: a.model } : {}) };
     }
+    // The wiki's question-answering agent, for the run and its team.
+    if (run.wiki) defined[WIKI_AGENT] = wikiAgent(run.wiki);
     // A customer's thread on the Zalo desk: the boxed-in agent of desk.mjs (no hooks, no shell,
     // no connectors; it reads only the knowledge folder).
     const opts = t.desk ? {

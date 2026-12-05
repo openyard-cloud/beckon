@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { wikiSource, wikiDir, syncWiki, wikiPrompt } from '../src/wiki.mjs';
+import { wikiSource, wikiDir, syncWiki, wikiPrompt, wikiAgent } from '../src/wiki.mjs';
 import { tempDir } from './helpers.mjs';
 
 const sh = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -98,12 +98,23 @@ test('the prompt points at the index page and says the code wins', () => {
   assert.ok(text.includes(`code wiki at ${dir} (wiki commit abcdef1)`));
   assert.ok(text.includes(join(dir, 'index.md')));
   assert.match(text, /Your first step on any task or question that involves the code/);
-  assert.match(text, /the code is the truth/);
+  assert.match(text, /The code is the truth/);
+  assert.match(text, /subagent_type "wiki-guide"/);
   assert.match(text, /Never edit the wiki/);
 
   const bare = tempDir('beckon-wiki-prompt-');
   mkdirSync(join(bare, 'api'));
   const plain = wikiPrompt({ dir: bare, sha: null }).join('\n');
-  assert.match(plain, /itself: read the pages for that area/);
+  assert.match(plain, /its file names say what each page covers/);
   assert.ok(!plain.includes('wiki commit'));
+});
+
+test('the wiki agent answers from the wiki, checked in the code, and changes nothing', () => {
+  const dir = tempDir('beckon-wiki-agent-');
+  writeFileSync(join(dir, 'index.md'), '# Wiki\n');
+  const agent = wikiAgent({ dir });
+  assert.deepEqual(agent.tools, ['Read', 'Grep', 'Glob']);
+  assert.ok(agent.prompt.includes(join(dir, 'index.md')));
+  assert.match(agent.prompt, /Check every file, function, table and line you will cite in the code itself/);
+  assert.match(agent.description, /file:line/);
 });

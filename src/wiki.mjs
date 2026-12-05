@@ -62,12 +62,32 @@ async function update(source, dir, gitImpl) {
   }
 }
 
+export const WIKI_AGENT = 'wiki-guide';
+
+// The run's way to ask the wiki a question (DeepWiki's ask_wiki_question): a subagent that reads
+// the wiki pages for the question, checks them in the code and answers with file:line, so the
+// run gets the answer without the pages filling its own context.
+export function wikiAgent({ dir }) {
+  const entry = wikiEntry(dir);
+  return {
+    description: 'Answers a question about how this project\'s code works or where something is, from the code wiki checked against the code, with file:line references. Give it one precise question.',
+    tools: ['Read', 'Grep', 'Glob'],
+    prompt: [
+      `You answer one question about this repository's code. The code wiki at ${dir} has pages written from the code${entry ? `; ${join(dir, entry)} lists them and the code each one covers` : ''}.`,
+      '1. Find the wiki pages for the question and read the parts that answer it.',
+      '2. Check every file, function, table and line you will cite in the code itself (the current working directory). The code is the truth: a page can be behind it.',
+      '3. Answer in at most 12 lines: the direct answer first, then the places that matter as path:line with a few words each. Say where the wiki was wrong or silent, and what you could not confirm.',
+      'Do not edit anything. Do not explain the wiki or your search, only the answer.',
+    ].join('\n'),
+  };
+}
+
 // The lines of the system prompt that point a run at the wiki.
 export function wikiPrompt({ dir, sha }) {
   const entry = wikiEntry(dir);
-  const start = entry ? `read ${join(dir, entry)}, which lists the pages and the code each one covers, then` : 'read';
+  const start = entry ? `${join(dir, entry)} lists the pages and the code each one covers` : 'its file names say what each page covers';
   return [
-    `- This project has a code wiki at ${dir}${sha ? ` (wiki commit ${sha.slice(0, 7)})` : ''}: pages written from the code that explain how each area works, which files and functions matter, how data flows and what to watch when changing it. Your first step on any task or question that involves the code, before any search or read in the code itself: ${start} the pages for that area. They tell you where to look, so you read the right files instead of searching the codebase from scratch; even a quick question starts there.`,
-    '- Then check in the code what you rely on: the code is the truth and a page can be behind it (it names the commit it was written from, generated_from in its front matter, when it has one). When a page turned out wrong, say so in one line of your report. Never edit the wiki. When you hand work to a subagent, give it the wiki\'s path and the pages that matter.',
+    `- This project has a code wiki at ${dir}${sha ? ` (wiki commit ${sha.slice(0, 7)})` : ''}: pages written from the code that explain how each area works, which files and functions matter, how data flows and what to watch when changing it (${start}). Your first step on any task or question that involves the code, before any search or read in the code itself: ask the ${WIKI_AGENT} agent (Agent tool, subagent_type "${WIKI_AGENT}") one precise question per thing you need to know, such as where a flow is handled or what a change will touch; ask independent questions in the same message so they run at once. It answers from the wiki, checked against the code, with file:line, so you read only the lines that matter instead of searching the codebase from scratch. You can also read the wiki pages yourself.`,
+    '- The code is the truth and the wiki can be behind it (a page names the commit it was written from, generated_from in its front matter, when it has one): check in the code what you change or rely on. When the wiki turned out wrong, say so in one line of your report. Never edit the wiki. When you hand work to another subagent, tell it to ask the ' + WIKI_AGENT + ' agent too, or give it the wiki\'s path.',
   ];
 }
