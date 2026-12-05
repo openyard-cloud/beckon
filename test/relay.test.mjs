@@ -45,3 +45,22 @@ test('answers the challenge with an HMAC, republishes open requests and relays s
   assert.deepEqual(ws.sent.at(-1), { type: 'result', reqId: 'r2', status: 'refused', reason: 'nope' });
   client.stop();
 });
+
+test('a Zalo event is acknowledged once handled, and kept at the relay otherwise', async () => {
+  const client = new RelayClient({ url: 'https://relay.example.workers.dev', token: 'x'.repeat(48), WebSocketImpl: FakeSocket, pingMs: 60_000 });
+  const got = [];
+  client.handlers.zalo = async (e) => { got.push(e); return e.body !== 'later'; };
+  client.start();
+  const ws = FakeSocket.last;
+  ws.deliver({ type: 'challenge', nonce: 'n' });
+  ws.deliver({ type: 'ready' });
+  ws.deliver({ type: 'zalo', id: '000001700000000-abcdefgh', body: '{"event_name":"user_send_text"}', signature: 'mac=ab', at: 1 });
+  await tick();
+  assert.deepEqual(got[0], { body: '{"event_name":"user_send_text"}', signature: 'mac=ab' });
+  assert.deepEqual(ws.sent.at(-1), { type: 'zalo-ack', id: '000001700000000-abcdefgh' });
+  const before = ws.sent.length;
+  ws.deliver({ type: 'zalo', id: '000001700000001-abcdefgh', body: 'later', signature: 'mac=ab', at: 2 });
+  await tick();
+  assert.equal(ws.sent.length, before, 'not acknowledged: the relay sends it again later');
+  client.stop();
+});

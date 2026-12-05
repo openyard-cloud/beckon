@@ -9,12 +9,20 @@
 //   GET  /s/:id        secret form          POST /s/:id   encrypted submission or cancel
 //   GET  /e/:id        passkey enrollment   POST /e/:id   new passkey
 //   GET  /app.js       the page script (the only script, allowed by CSP 'self')
+//   POST /zalo         a Zalo Official Account webhook event: kept and passed to the daemon, which
+//                      checks Zalo's signature (the relay holds no Zalo secret) and acknowledges
+//                      it; events wait here (up to ZALO_KEEP, for 7 days) while the daemon is away
+//   GET  /<ZALO_VERIFY_FILE>, and the meta tag ZALO_VERIFY_META on /: Zalo's domain verification
 
 import { DurableObject } from 'cloudflare:workers';
 import { PAGE_SCRIPT } from './page.mjs';
 
 const ID = /^[A-Za-z0-9_-]{43}$/;
 const MAX_BODY = 16 * 1024;
+// Zalo webhook events: the largest kept, how many wait at most, and for how long.
+const ZALO_MAX_BODY = 64 * 1024;
+const ZALO_KEEP = 2000;
+const ZALO_KEEP_MS = 7 * 86_400_000;
 
 const SECURITY = {
   'cache-control': 'no-store',
@@ -39,8 +47,15 @@ export default {
     if (url.pathname === '/app.js') {
       return new Response(PAGE_SCRIPT, { headers: { ...SECURITY, 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } });
     }
+    // Zalo verifies a domain with a file it hands out, or a meta tag on the home page.
+    if (env.ZALO_VERIFY_FILE && url.pathname === `/${env.ZALO_VERIFY_FILE}`) {
+      return new Response(env.ZALO_VERIFY_HTML ?? '', { headers: { ...SECURITY, 'content-type': 'text/html; charset=utf-8' } });
+    }
+    if (url.pathname === '/' && env.ZALO_VERIFY_META) {
+      return html(page('beckon', '<p>Nothing here.</p>').replace('<head>', `<head><meta name="zalo-platform-site-verification" content="${esc(env.ZALO_VERIFY_META)}" />`));
+    }
     const relay = env.RELAY.get(env.RELAY.idFromName('beckon'));
-    if (url.pathname === '/connect' || /^\/[se]\/[A-Za-z0-9_-]+$/.test(url.pathname)) return relay.fetch(request);
+    if (url.pathname === '/connect' || url.pathname === '/zalo' || /^\/[se]\/[A-Za-z0-9_-]+$/.test(url.pathname)) return relay.fetch(request);
     return html(page('beckon', '<p>Nothing here.</p>'), 404);
   },
 };
@@ -108,6 +123,7 @@ export class Relay extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/connect') return this.connect(request);
+    if (url.pathname === '/zalo') return this.zalo(request);
     const [, kind, id] = url.pathname.split('/');
     if (!ID.test(id)) return gone();
     const record = await this.ctx.storage.get(`r:${id}`);
@@ -141,6 +157,36 @@ export class Relay extends DurableObject {
     return json(await result);
   }
 
+  // Zalo wants a 200 within 2 seconds and retries only when it cannot connect, so an event is
+  // stored before the answer and passed on from storage; the daemon acknowledges each one.
+  async zalo(request) {
+    if (request.method !== 'POST') return json({ status: 'invalid', reason: 'method' }, 405);
+    const signature = request.headers.get('x-zevent-signature');
+    if (!signature) return json({ status: 'invalid', reason: 'no signature' }, 401);
+    const body = await request.text();
+    if (body.length > ZALO_MAX_BODY) return json({ status: 'invalid', reason: 'too large' }, 413);
+    // With the OA's secret key set here too (wrangler secret put ZALO_OA_SECRET), only events Zalo
+    // signed are kept; the daemon checks the signature either way.
+    if (this.env.ZALO_OA_SECRET && !(await zaloSigned(body, signature, this.env.ZALO_OA_SECRET))) return json({ status: 'invalid', reason: 'bad signature' }, 401);
+    const id = `${String(Date.now()).padStart(15, '0')}-${b64url(crypto.getRandomValues(new Uint8Array(6)))}`;
+    const event = { id, body, signature, at: Date.now() };
+    await this.ctx.storage.put(`z:${id}`, event);
+    const daemon = this.daemon();
+    if (daemon) {
+      daemon.send(JSON.stringify({ type: 'zalo', ...event }));
+    } else {
+      // Nobody to take them: keep the newest ZALO_KEEP.
+      const kept = await this.ctx.storage.list({ prefix: 'z:', reverse: true, limit: ZALO_KEEP + 20 });
+      if (kept.size > ZALO_KEEP) await this.ctx.storage.delete([...kept.keys()].slice(ZALO_KEEP));
+    }
+    await this.ctx.storage.setAlarm(Math.min(Date.now() + ZALO_KEEP_MS, (await this.ctx.storage.getAlarm()) ?? Infinity));
+    return json({ status: 'ok' });
+  }
+
+  async flushZalo(ws) {
+    for (const event of (await this.ctx.storage.list({ prefix: 'z:' })).values()) ws.send(JSON.stringify({ type: 'zalo', ...event }));
+  }
+
   async connect(request) {
     if (request.headers.get('upgrade') !== 'websocket') return new Response('expected a websocket', { status: 426 });
     if (!this.env.RELAY_TOKEN || this.env.RELAY_TOKEN.length < 32) return new Response('relay is not configured', { status: 500 });
@@ -172,12 +218,15 @@ export class Relay extends DurableObject {
       }
       ws.serializeAttachment({ authed: true });
       ws.send(JSON.stringify({ type: 'ready' }));
+      await this.flushZalo(ws);
       return;
     }
     if (msg.type === 'open' && ID.test(msg.id) && (msg.kind === 'secret' || msg.kind === 'enroll')) {
       const expiresAt = Math.min(Number(msg.expiresAt) || 0, Date.now() + 30 * 60_000);
       await this.ctx.storage.put(`r:${msg.id}`, { kind: msg.kind, meta: msg.meta ?? {}, expiresAt, used: false });
       await this.ctx.storage.setAlarm(Math.min(expiresAt + 1000, (await this.ctx.storage.getAlarm()) ?? Infinity));
+    } else if (msg.type === 'zalo-ack' && typeof msg.id === 'string' && /^[0-9]{15}-[A-Za-z0-9_-]{8}$/.test(msg.id)) {
+      await this.ctx.storage.delete(`z:${msg.id}`);
     } else if (msg.type === 'close' && ID.test(msg.id)) {
       await this.ctx.storage.delete(`r:${msg.id}`);
     } else if (msg.type === 'result' && typeof msg.reqId === 'string') {
@@ -197,6 +246,10 @@ export class Relay extends DurableObject {
       if (now > record.expiresAt + 60_000) await this.ctx.storage.delete(key);
       else next = Math.min(next, record.expiresAt + 61_000);
     }
+    for (const [key, event] of await this.ctx.storage.list({ prefix: 'z:' })) {
+      if (now > event.at + ZALO_KEEP_MS) await this.ctx.storage.delete(key);
+      else next = Math.min(next, event.at + ZALO_KEEP_MS + 1000);
+    }
     for (const ws of this.ctx.getWebSockets('daemon')) {
       const s = ws.deserializeAttachment();
       if (!s?.authed && now - (s?.at ?? 0) > 10_000) ws.close(4001, 'authentication timed out');
@@ -213,6 +266,19 @@ function b64url(bytes) {
   let s = '';
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Zalo signs an event as X-ZEvent-Signature: mac=sha256(app_id + body + timestamp + OA secret key).
+async function zaloSigned(body, header, secret) {
+  let event;
+  try {
+    event = JSON.parse(body);
+  } catch {
+    return false;
+  }
+  const data = new TextEncoder().encode(`${event.app_id ?? ''}${body}${event.timestamp ?? ''}${secret}`);
+  const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return header.replace(/^mac=/i, '').trim().toLowerCase() === hex;
 }
 
 async function hmacOk(token, nonce, mac) {

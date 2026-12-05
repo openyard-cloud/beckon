@@ -16,7 +16,7 @@ export class RelayClient extends EventEmitter {
     this.stopped = false;
     this.failures = 0;
     this.records = new Map(); // id -> open message, re-sent after a reconnect
-    this.handlers = { submit: null, enrolled: null };
+    this.handlers = { submit: null, enrolled: null, zalo: null };
   }
 
   start() {
@@ -93,6 +93,17 @@ export class RelayClient extends EventEmitter {
         else ws.send(JSON.stringify(open));
       }
       this.emit('ready');
+    } else if (msg.type === 'zalo' && typeof msg.id === 'string') {
+      // A Zalo webhook event the relay keeps until it is acknowledged: the handler returns true
+      // once the event is taken care of (or is to be dropped); otherwise it comes again after
+      // the next reconnect.
+      let done = false;
+      try {
+        done = Boolean(await this.handlers.zalo?.({ body: String(msg.body ?? ''), signature: String(msg.signature ?? '') }));
+      } catch (e) {
+        this.log(`Zalo event failed: ${e.message}`);
+      }
+      if (done) ws.send(JSON.stringify({ type: 'zalo-ack', id: msg.id }));
     } else if ((msg.type === 'submit' || msg.type === 'enrolled') && msg.reqId) {
       const handler = this.handlers[msg.type];
       let result;

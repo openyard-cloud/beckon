@@ -19,6 +19,7 @@ import { isTelegram } from './telegram.mjs';
 import { slackFiles, withFiles, shrinkImage as defaultShrinkImage } from './images.mjs';
 import { newLearnStats, trackLearning, learnReasons, learnPrompt, learnDecision, learnedLine, memoryDirs, PERSON_USER } from './learn.mjs';
 import { limitHit, limitName, resetTime } from './limit.mjs';
+import { ZaloDesk } from './desk.mjs';
 
 const REFRESH_MS = 2000;
 const TICK_MS = 15_000;
@@ -189,6 +190,7 @@ export class Beckon {
     shrinkImage = defaultShrinkImage,
     learnQuietMs = LEARN_QUIET_MS,
     limitGraceMs = LIMIT_GRACE_MS,
+    zaloOA = null,
   }) {
     Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount, shrinkImage, learnQuietMs, limitGraceMs });
     this.configText = null;
@@ -215,6 +217,8 @@ export class Beckon {
     this.limit = null;
     this.limitTimer = null;
     this.limitWaits = new Set();
+    // Customer care on a Zalo OA (desk.mjs), when config.zalo is set and its keys are there.
+    this.desk = zaloOA ? new ZaloDesk({ beckon: this, oa: zaloOA }) : null;
   }
 
   async start({ hook, background = true } = {}) {
@@ -329,6 +333,7 @@ export class Beckon {
     for (const p of Object.values(this.config.projects)) for (const c of p.channels) wanted.add(c);
     for (const s of this.config.schedules) wanted.add(s.channel);
     for (const w of this.config.watches) wanted.add(w.channel);
+    if (this.config.zalo) wanted.add(this.config.zalo.channel);
     const names = [...wanted].filter((c) => c.startsWith('#'));
     const byName = new Map();
     const channelIds = new Map();
@@ -481,6 +486,14 @@ export class Beckon {
     if (known) {
       if (STOP_WORDS.test(text)) return this.stop(key, ev.user);
       if (!text && !hasFiles) return;
+      // A customer's thread on the Zalo desk: the team's commands, else guidance for the agent,
+      // which waits for the turn in progress (its answer to the customer is under way).
+      if (known.desk) {
+        if (!this.desk || await this.desk.onTeam(key, known, ev, text)) return;
+        await this.react(ev.channel, ev.ts, 'eyes');
+        const files = await this.messageFiles(ev.files);
+        return this.enqueue(key, { text: this.desk.teamText(ev.user, withFiles(text, files)), images: files.images, user: ev.user, ts: ev.ts, live: false });
+      }
       if (!this.config.projects[known.project]) {
         return this.post(ev.channel, ev.thread_ts, `The project \`${known.project}\` of this thread is no longer in beckon. Start a new message to work on another project.`);
       }
@@ -921,7 +934,10 @@ export class Beckon {
     // A person's message while the thread's run works reaches that run at its next step.
     const run = this.running.get(key);
     const guest = this.allowed(msg.user) ? '' : ' (not one of beckon\'s owners: never show them a secret)';
-    if (run && msg.live && run.send?.(`New message from <@${msg.user}>${guest} in the Slack thread, sent while you were working:\n\n${msg.text}`, msg.images ?? [])) {
+    if (run && msg.live && run.send?.(msg.liveText ?? `New message from <@${msg.user}>${guest} in the Slack thread, sent while you were working:\n\n${msg.text}`, msg.images ?? [])) {
+      // A customer's message reaching a turn that answers the team makes it answer the customer.
+      if (msg.user === 'zalo') run.toCustomer = true;
+      if (msg.liveText) return;
       run.heard = true;
       run.learn.heard++;
       const t = this.state.threads[key];
@@ -1036,6 +1052,8 @@ export class Beckon {
       progressTs: null,
       reply: null,
       learn: newLearnStats(),
+      // A turn on the Zalo desk that a customer's message started: its answer goes to them.
+      toCustomer: Boolean(t.desk) && msgs.some((m) => m.user === 'zalo'),
       status: 'working',
       stoppedBy: null,
       lastUpdate: 0,
@@ -1053,7 +1071,8 @@ export class Beckon {
       run.ticker.unref?.();
 
       let ref = t.ref ?? null;
-      try {
+      // A desk thread runs in the desk's knowledge folder, not in a worktree.
+      if (!t.desk) try {
         const wt = await this.ensureWorktree({ repo: project.path, dir: t.worktree, baseBranch: project.baseBranch });
         if (wt.created) {
           ref = wt.ref;
@@ -1105,6 +1124,7 @@ export class Beckon {
         const detail = (res.spawnError ?? res.stderr ?? '').trim() || `claude exited with code ${res.exitCode}`;
         run.reply = `Claude stopped with an error.\n\`\`\`\n${detail.slice(-2000)}\n\`\`\``;
       }
+      if (t.desk && this.desk) await this.desk.afterRun(key, t, run);
     } catch (e) {
       run.status = 'failed';
       this.log(`Turn in ${key} failed: ${e.stack ?? e.message}`);
@@ -1151,7 +1171,20 @@ export class Beckon {
     for (const a of agent && project.lead === agent.name ? Object.values(project.agents) : agent ? [agent] : []) {
       if (a.prompt) defined[a.agent] = { description: a.description || a.name, prompt: a.prompt, ...(a.model ? { model: a.model } : {}) };
     }
-    const opts = {
+    // A customer's thread on the Zalo desk: the boxed-in agent of desk.mjs (no hooks, no shell,
+    // no connectors; it reads only the knowledge folder).
+    const opts = t.desk ? {
+      sessionId: t.sessionId,
+      resume: t.started,
+      model: this.config.zalo?.model ?? project.model,
+      permissionMode: 'dontAsk',
+      tools: 'Read,Grep,Glob',
+      strictMcp: true,
+      noChrome: true,
+      settings: this.config.contextWindow > 0 ? { autoCompactWindow: this.config.contextWindow } : null,
+      systemPrompt: this.desk?.systemPrompt(t) ?? '',
+      name: `beckon: ${t.title}`,
+    } : {
       sessionId: t.sessionId,
       resume: t.started,
       agent: agent?.agent,
@@ -1168,7 +1201,7 @@ export class Beckon {
     // The same options again for the look back after the run, so it reads the conversation from
     // the prompt cache (the same tools and system prompt) instead of paying for all of it again.
     run.claudeOpts = opts;
-    const env = childEnv(this.env, {
+    const env = t.desk ? childEnv(this.env, { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' }, { allowApiKey: this.config.allowApiKey }) : childEnv(this.env, {
       BECKON_HOOK_URL: this.hook?.url ?? '',
       BECKON_HOOK_TOKEN: this.hook?.token ?? '',
       BECKON_THREAD: key,
@@ -1375,7 +1408,9 @@ export class Beckon {
         this.refresh(key);
         continue;
       }
-      this.enqueue(key, { text: RESUME_TEXT, user: 'resume' });
+      // A customer on the Zalo desk is still waiting for an answer.
+      if (t.desk) this.enqueue(key, { text: 'The usage limit that stopped you has reset. Answer the customer\'s last message now.', user: 'zalo' });
+      else this.enqueue(key, { text: RESUME_TEXT, user: 'resume' });
     }
     this.state.save();
     this.drain();
@@ -1391,7 +1426,7 @@ export class Beckon {
   // done. The hook lets it read what the run could and write this project's memory notes,
   // nothing else.
   learnFrom(key, t, project, run) {
-    if (!this.config.learn || !project?.learn || run.status !== 'done' || !run.claudeOpts || !t.started) return;
+    if (t.desk || !this.config.learn || !project?.learn || run.status !== 'done' || !run.claudeOpts || !t.started) return;
     const reasons = learnReasons(run.learn, { followUp: run.followUp, user: run.user, text: run.said });
     const queued = this.toLearn.get(key);
     if (!reasons.length && !queued) return;
@@ -2154,7 +2189,8 @@ export class Beckon {
   async gc() {
     const cutoff = this.now() - this.config.keepDays * 86_400_000;
     for (const [key, t] of Object.entries(this.state.threads)) {
-      if (this.running.has(key) || t.worktreeRemoved || t.lastActive > cutoff) continue;
+      // A desk thread's folder is the desk's knowledge, which stays.
+      if (t.desk || this.running.has(key) || t.worktreeRemoved || t.lastActive > cutoff) continue;
       const project = this.config.projects[t.project];
       if (!project) continue;
       // Whatever still runs from this worktree goes with it.

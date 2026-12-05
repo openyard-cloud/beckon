@@ -13,6 +13,7 @@ import { ChatRouter } from './chat.mjs';
 import { StateStore } from './state.mjs';
 import { startHookServer } from './hookserver.mjs';
 import { Beckon } from './daemon.mjs';
+import { ZaloOA } from './zalo.mjs';
 
 export function log(msg) {
   console.log(`${new Date().toISOString()} ${msg}`);
@@ -35,7 +36,16 @@ export async function start(env = process.env) {
     spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore', detached: true }).unref();
   }
 
-  const secretSetup = startSecrets(config.secretRelay, env, paths.home);
+  const relay = startRelay(config.secretRelay, env);
+  const secretSetup = relay ? startSecrets(config.secretRelay, relay, paths.home) : null;
+  // Customer care on a Zalo OA: its events come through the relay.
+  let zaloOA = null;
+  if (config.zalo) {
+    zaloOA = new ZaloOA({ file: join(paths.home, 'zalo.json'), log });
+    const missing = zaloOA.missing();
+    if (!relay) log('Zalo desk is off: it needs the relay (secretRelay and BECKON_RELAY_TOKEN)');
+    else if (missing.length) log(`Zalo desk is waiting for its keys: ${missing.join(', ')} (beckon zalo set <name>)`);
+  }
 
   const telegram = telegramToken ? new TelegramChat(telegramToken, { log, stateFile: join(paths.home, 'telegram.json') }) : null;
   const slack = new ChatRouter({ slack: withSlack ? new SlackApi(botToken) : null, telegram });
@@ -49,6 +59,7 @@ export async function start(env = process.env) {
     env,
     log,
     configFile: paths.config,
+    zaloOA,
     secrets: secretSetup?.broker ?? null,
     secretScript: fileURLToPath(new URL('../bin/beckon-secret.mjs', import.meta.url)),
     attachScript: fileURLToPath(new URL('../bin/beckon-attach.mjs', import.meta.url)),
@@ -56,6 +67,15 @@ export async function start(env = process.env) {
   beckon.configText = readFileSync(paths.config, 'utf8');
   const hook = await startHookServer((body) => beckon.onHook(body), { log });
   await beckon.start({ hook });
+  if (relay && beckon.desk) {
+    relay.handlers.zalo = (event) => beckon.desk.onWebhook(event);
+    // The refresh token lasts 3 months from its last use: refreshing twice a day keeps the OA
+    // connected through quiet months, and says early when it no longer works.
+    const keepToken = () => zaloOA.missing().length || zaloOA.token().catch((e) => log(`Zalo: ${e.message}`));
+    keepToken();
+    setInterval(keepToken, 12 * 60 * 60_000).unref();
+  }
+  relay?.start();
 
   const socket = withSlack ? new SocketClient(appToken, { log }) : null;
   const safely = (label, fn) => (arg) => {
@@ -83,7 +103,7 @@ export async function start(env = process.env) {
     log(`Got ${signal}, finishing running tasks before stopping`);
     await beckon.shutdownGracefully(graceMs);
     secretSetup?.broker.cancelAll('beckon is shutting down');
-    secretSetup?.relay.stop();
+    relay?.stop();
     socket?.stop();
     await telegram?.stop();
     await hook.close();
@@ -138,16 +158,23 @@ export function watchConfig(file, beckon, { debounceMs = 500 } = {}) {
   return watcher;
 }
 
-// The secret handoff. Needs the relay (relay/, deployed to Cloudflare) and its token, the
-// beckon-ax helper (compiled from helpers/ax-focus.swift on first use) and the openyard Peekaboo
-// build with `type --secret-stdin`.
-function startSecrets(settings, env, home) {
+// The relay (relay/, deployed to Cloudflare): an outbound WebSocket that brings secrets typed on a
+// phone and Zalo webhook events to this machine.
+function startRelay(settings, env) {
   if (!settings) return null;
   const token = env.BECKON_RELAY_TOKEN;
   if (!token || token.length < 32) {
-    log('Secret handoff is off: BECKON_RELAY_TOKEN is missing from ~/.beckon/env');
+    log('The relay is off: BECKON_RELAY_TOKEN is missing from ~/.beckon/env');
     return null;
   }
+  const relay = new RelayClient({ url: settings.url, token, log });
+  relay.once('ready', () => log(`Connected to the relay ${settings.url}`));
+  return relay;
+}
+
+// The secret handoff. Needs the relay, the beckon-ax helper (compiled from
+// helpers/ax-focus.swift on first use) and the openyard Peekaboo build with `type --secret-stdin`.
+function startSecrets(settings, relay, home) {
   if (!existsSync(settings.axHelperPath)) {
     const source = fileURLToPath(new URL('../helpers/ax-focus.swift', import.meta.url));
     mkdirSync(dirname(settings.axHelperPath), { recursive: true });
@@ -161,7 +188,6 @@ function startSecrets(settings, env, home) {
     log(`Secret handoff is off: ${settings.peekabooPath} is missing (build openyard-cloud/Peekaboo)`);
     return null;
   }
-  const relay = new RelayClient({ url: settings.url, token, log });
   const broker = new SecretBroker({
     relayUrl: settings.url,
     relay,
@@ -171,7 +197,5 @@ function startSecrets(settings, env, home) {
     typeSecret: peekabooTypist(settings.peekabooPath),
     log,
   });
-  relay.once('ready', () => log(`Connected to the secret relay ${settings.url}`));
-  relay.start();
   return { broker, relay };
 }
