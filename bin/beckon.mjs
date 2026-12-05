@@ -19,7 +19,8 @@ Usage:
   beckon service uninstall
   beckon service status
   beckon zalo set <key>       store a Zalo OA key, read from the input (app-id, app-secret,
-                              oa-secret, refresh-token); for example through beckon-secret --run
+                              oa-secret, refresh-token, or token-url and token-key when another
+                              program holds the OA token); for example through beckon-secret --run
   beckon zalo status          which Zalo keys are set (never their values) and whether the token works
 
 Options for "service install":

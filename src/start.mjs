@@ -70,7 +70,8 @@ export async function start(env = process.env) {
   if (relay && beckon.desk) {
     relay.handlers.zalo = (event) => beckon.desk.onWebhook(event);
     // The refresh token lasts 3 months from its last use: refreshing twice a day keeps the OA
-    // connected through quiet months, and says early when it no longer works.
+    // connected through quiet months, and says early when it no longer works. (With token-url,
+    // this asks that URL, which keeps its own chain alive the same way.)
     const keepToken = () => zaloOA.missing().length || zaloOA.token().catch((e) => log(`Zalo: ${e.message}`));
     keepToken();
     setInterval(keepToken, 12 * 60 * 60_000).unref();
