@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
 import { RULE_IDS } from './policy.mjs';
+import { wikiSource } from './wiki.mjs';
 
 // A function name a SELECT may call, with or without its schema.
 const SQL_NAME = /^[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*)?$/;
@@ -128,7 +129,7 @@ export function validateConfig(raw) {
       if (!isStringArray(autoAllow) || autoAllow.some((id) => !RULE_IDS.includes(id))) {
         errors.push(`${at}.autoAllow: a list of rule ids, from ${RULE_IDS.join(', ')}`);
       }
-      for (const key of ['baseBranch', 'model', 'setup', 'instructions', 'mcpConfig']) {
+      for (const key of ['baseBranch', 'model', 'setup', 'instructions', 'mcpConfig', 'wiki']) {
         if (p[key] !== undefined && typeof p[key] !== 'string') errors.push(`${at}.${key}: must be a string`);
       }
       if (p.learn !== undefined && typeof p.learn !== 'boolean') errors.push(`${at}.learn: true or false`);
@@ -152,6 +153,8 @@ export function validateConfig(raw) {
         // false: this project's runs are not asked what they learned (see learn in the top level).
         learn: p.learn !== false,
         mcpConfig: typeof p.mcpConfig === 'string' ? expandHome(p.mcpConfig) : null,
+        // The project's code wiki (src/wiki.mjs): a git URL beckon keeps a clone of, or a folder.
+        wiki: wikiOf(p.wiki),
         agents,
         defaultAgent: typeof p.defaultAgent === 'string' && agents[p.defaultAgent] ? p.defaultAgent : null,
         // The agent that leads the others: it plans the work and assigns it, and gets their reports.
@@ -400,4 +403,9 @@ export function loadConfig(file) {
     throw new Error(`${file} has problems:\n  - ${errors.join('\n  - ')}`);
   }
   return config;
+}
+
+function wikiOf(value) {
+  const source = wikiSource(value);
+  return source?.path ? { path: expandHome(source.path) } : source;
 }

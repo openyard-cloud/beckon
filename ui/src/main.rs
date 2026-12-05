@@ -318,7 +318,7 @@ impl App {
             "runs": runs,
             "threads": threads.len(),
             "projects": cfg["projects"].as_object().map(|o| o.len()).unwrap_or(0),
-            "projectList": project_list(&cfg, &runs),
+            "projectList": project_list(&cfg, &runs, &self.home),
             // the Claude account the runs use, and the connectors and MCP servers runs start with
             "account": state["account"].clone(),
             "connections": state["connections"].clone(),
@@ -498,11 +498,52 @@ impl App {
     }
 }
 
+// ---- a project's code wiki (src/wiki.mjs in beckon) ----
+
+/// Where the wiki is and how fresh: a git URL is read from beckon's clone in ~/.beckon/wikis,
+/// a folder as it is. Null when the project has no wiki.
+fn wiki_status(name: &str, source: &Value, home: &Path) -> Value {
+    let Some(src) = source.as_str().map(str::trim).filter(|s| !s.is_empty()) else { return Value::Null };
+    let is_url = ["https://", "http://", "ssh://", "git://", "file://"].iter().any(|p| src.starts_with(p))
+        || (src.contains('@') && src.contains(':') && !src.starts_with('/') && !src.starts_with('~'));
+    let dir = if is_url {
+        home.join("wikis").join(name)
+    } else if let Some(rest) = src.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(src)
+    };
+    let d = dir.to_string_lossy().into_owned();
+    let sha = sys::run("git", &["-C", &d, "rev-parse", "HEAD"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // The last fetch beckon made before a run (a clone has no FETCH_HEAD until its first update).
+    let fetched = ["FETCH_HEAD", "HEAD"].iter().find_map(|f| fs::metadata(dir.join(".git").join(f)).and_then(|m| m.modified()).ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    let index = ["index.md", "README.md", "Home.md"].into_iter().find(|f| dir.join(f).is_file());
+    json!({
+        "source": src, "kind": if is_url { "git" } else { "folder" }, "dir": d,
+        "present": dir.is_dir(), "sha": sha, "pages": count_pages(&dir),
+        "index": index,
+        "fetchedAt": if is_url { fetched } else { None },
+    })
+}
+
+/// Markdown pages in the wiki, skipping dot folders (.git) and links.
+fn count_pages(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries.flatten().map(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Ok(kind) = e.file_type() else { return 0 };
+        if n.starts_with('.') || kind.is_symlink() { 0 }
+        else if kind.is_dir() { count_pages(&e.path()) }
+        else if n.ends_with(".md") { 1 } else { 0 }
+    }).sum()
+}
+
 // ---- projects and their agents, for the overview and the menu bar ----
 
 /// Each project with its agents: role, whether beckon defines it (a prompt), and whether it is
 /// working now. All agents post through beckon's own Slack app; with a lead, only the lead posts.
-fn project_list(cfg: &Value, runs: &[Value]) -> Value {
+fn project_list(cfg: &Value, runs: &[Value], home: &Path) -> Value {
     let projects = cfg["projects"].as_object().cloned().unwrap_or_default();
     Value::Array(
         projects
@@ -532,7 +573,7 @@ fn project_list(cfg: &Value, runs: &[Value]) -> Value {
                             .collect()
                     })
                     .unwrap_or_default();
-                json!({ "name": name, "agents": agents, "lead": p["lead"], "running": running_of(None) })
+                json!({ "name": name, "agents": agents, "lead": p["lead"], "running": running_of(None), "wiki": wiki_status(name, &p["wiki"], home) })
             })
             .collect(),
     )

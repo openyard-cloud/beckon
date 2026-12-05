@@ -126,3 +126,19 @@ test('sqlReadFunctions takes SQL function names', () => {
   const bad = validateConfig({ users: ['U1'], projects: { a: { path: '/a', sqlReadFunctions: ['drop table x; --'] } } });
   assert.match(bad.errors[0], /sqlReadFunctions/);
 });
+
+test('a project wiki is a git URL or a folder', () => {
+  const { config, errors } = validateConfig({
+    users: ['U1'],
+    projects: {
+      a: { path: '/tmp', channels: [], wiki: 'git@github.com:you/app-wiki.git' },
+      b: { path: '/tmp', channels: [], wiki: '/srv/app-wiki' },
+      c: { path: '/tmp', channels: [] },
+      d: { path: '/tmp', channels: [], wiki: true },
+    },
+  });
+  assert.deepEqual(errors, ['projects.d.wiki: must be a string']);
+  assert.deepEqual(config.projects.a.wiki, { url: 'git@github.com:you/app-wiki.git' });
+  assert.deepEqual(config.projects.b.wiki, { path: '/srv/app-wiki' });
+  assert.equal(config.projects.c.wiki, null);
+});

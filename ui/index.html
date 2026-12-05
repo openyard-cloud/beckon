@@ -473,6 +473,20 @@ async function overview(my) {
 
 // ---- a project ----
 const SUBS = { agents: 'Agents', runs: 'Runs', plan: 'Lịch & watch', settings: 'Cài đặt' };
+// The project's code wiki: where it is, how fresh, and that runs ask it before the code.
+function wikiBox(name, w) {
+  const settings = h('button', { class: 'link', onclick: () => go({ v: 'project', p: name, s: 'settings' }) }, w ? 'Sửa' : '+ Thêm wiki');
+  if (!w) return [h('h2', {}, 'Wiki code', settings),
+    h('div', { class: 'box empty' }, 'Chưa có wiki code. Thêm link repo wiki ở Cài đặt: mỗi lượt chạy sẽ hỏi wiki trước khi đọc code, nên tìm đúng file nhanh hơn và trả lời sâu hơn.')];
+  const fresh = !w.present ? (w.kind === 'git' ? 'Chưa tải: beckon clone ở lượt chạy tới' : 'Không thấy thư mục này')
+    : [`${w.pages} trang`, w.sha ? 'commit ' + w.sha.slice(0, 7) : null, w.fetchedAt ? 'kéo mới ' + ago(w.fetchedAt) : null].filter(Boolean).join(' · ');
+  return [h('h2', {}, 'Wiki code', settings),
+    h('div', { class: 'box', style: 'padding:12px 14px;display:grid;gap:6px' },
+      h('div', { style: 'display:flex;gap:6px;align-items:center' }, h('span', { class: 'dot ' + (w.present ? 'ok' : '') }), h('b', {}, fresh)),
+      h('div', { class: 'muted small mono', style: 'word-break:break-all' }, w.source),
+      h('div', { class: 'muted small' }, w.kind === 'git' ? 'beckon kéo bản mới trước mỗi lượt. ' : '', 'Mỗi lượt có agent wiki-guide: hỏi một câu, nó đọc wiki, kiểm lại trong code và trả lời kèm file:dòng.'))];
+}
+
 async function project(my) {
   const name = page.p, sub = page.s ?? 'agents';
   const p = ov.projectList.find((x) => x.name === name);
@@ -497,6 +511,7 @@ async function project(my) {
           h('span', { class: 'grow' }, a.lead ? 'trao đổi trong Slack' : p.lead ? `làm dưới ${p.lead}` : 'nhận việc khi được tag')))),
         h('button', { class: 'card add', onclick: () => addAgent(name) }, icon('plus'), 'Thêm agent')),
       p.agents.length ? null : h('p', { class: 'muted' }, 'Chưa có agent: việc ở project này chạy bằng Claude Code thường.'),
+      wikiBox(name, p.wiki),
       h('h2', {}, 'Đang chạy'), runRows(runs, false),
       h('h2', {}, 'Gần đây', h('button', { class: 'link', onclick: () => go({ v: 'project', p: name, s: 'runs' }) }, 'Xem tất cả')),
       recent.length ? threadRows(recent) : h('div', { class: 'box empty' }, 'Chưa có việc nào.')));
@@ -688,7 +703,8 @@ function projectSettings(name) {
     group('Kho mã', [
       f(p, 'path', 'Thư mục', 'git repository của project', 'text', { mono: true, placeholder: '~/code/myapp' }),
       f(p, 'baseBranch', 'Nhánh gốc', null, 'text', { mono: true, placeholder: 'nhánh mặc định của remote' }),
-      f(p, 'setup', 'Lệnh setup', 'chạy khi tạo worktree mới', 'text', { mono: true, placeholder: 'npm ci' })]),
+      f(p, 'setup', 'Lệnh setup', 'chạy khi tạo worktree mới', 'text', { mono: true, placeholder: 'npm ci' }),
+      f(p, 'wiki', 'Wiki code', 'git URL (beckon giữ bản clone, kéo mới trước mỗi lượt) hoặc thư mục; Claude đọc trước khi đọc code', 'text', { mono: true, placeholder: 'https://github.com/you/myapp-wiki.git' })]),
     group('Slack', [f(p, 'channels', 'Kênh', 'tên hoặc ID, cách nhau bằng dấu phẩy', 'list', { mono: true, placeholder: '#myapp, C0123ABC' })]),
     keys.length ? group('Đội', [
       f(p, 'lead', 'Lead', 'lên kế hoạch và điều phối các agent khác', 'select', { options: keys, blank: '(không)' }),

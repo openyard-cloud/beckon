@@ -77,3 +77,9 @@ test('an agent run names the agent and loads each skills folder as a plugin', ()
   assert.deepEqual(args.flatMap((a, i) => (a === '--plugin-dir' ? [args[i + 1]] : [])), ['/w/.claude/roles/qa', '/x']);
   assert.ok(!claudeArgs({ sessionId: 's' }).includes('--agent'));
 });
+
+test('folders the run reads without asking, such as the project wiki, are added with --add-dir', () => {
+  const args = claudeArgs({ sessionId: 's', addDirs: ['/b/wikis/app'] });
+  assert.deepEqual(args.flatMap((a, i) => (a === '--add-dir' ? [args[i + 1]] : [])), ['/b/wikis/app']);
+  assert.ok(!claudeArgs({ sessionId: 's' }).includes('--add-dir'));
+});

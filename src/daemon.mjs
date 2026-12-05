@@ -14,6 +14,7 @@ import { slackToPlain, commandText, chunkMarkdown, oneLine, duration } from './t
 import { matchRule, inputText, outsideArea } from './policy.mjs';
 import { claudeArgs, hookSettings, runClaude as defaultRunClaude, childEnv } from './claude.mjs';
 import { ensureWorktree as defaultEnsureWorktree, removeWorktree as defaultRemoveWorktree } from './worktree.mjs';
+import { syncWiki as defaultSyncWiki, wikiDir, wikiPrompt, wikiAgent, WIKI_AGENT } from './wiki.mjs';
 import { parseCron, cronMatches, minuteKey } from './cron.mjs';
 import { isTelegram } from './telegram.mjs';
 import { slackFiles, withFiles, shrinkImage as defaultShrinkImage } from './images.mjs';
@@ -191,7 +192,12 @@ export class Beckon {
     learnQuietMs = LEARN_QUIET_MS,
     limitGraceMs = LIMIT_GRACE_MS,
     zaloOA = null,
+    syncWiki = defaultSyncWiki,
+    wikisDir = null,
   }) {
+    // Clones of the projects' code wikis, next to the worktrees.
+    this.wikisDir = wikisDir ?? join(dirname(worktreesDir), 'wikis');
+    this.syncWiki = syncWiki;
     Object.assign(this, { config, slack, state, worktreesDir, nodePath, hookScript, env, log, runClaude, ensureWorktree, removeWorktree, runSetup, now, configFile, secrets, secretScript, attachScript, scanLeftovers, stopLeftovers, readAccount, shrinkImage, learnQuietMs, limitGraceMs });
     this.configText = null;
     this.hook = null;
@@ -977,7 +983,7 @@ export class Beckon {
     }
   }
 
-  systemPrompt(t, project, user, ref) {
+  systemPrompt(t, project, user, ref, wiki = null) {
     const lines = [
       `You are working through beckon: this request came from Slack${user === 'watch' ? ', from an alert in a channel beckon watches' : user === 'resume' ? ': beckon continues the work of this thread, which the Claude usage limit stopped' : String(user).startsWith('agent:') ? `, from the project's ${user.slice(6)} agent, which handed this thread to you; its message is above in the conversation` : user && user !== 'schedule' ? `, from <@${user}>` : ' on a schedule'}, and your final message is posted back to the Slack thread as markdown.`,
       '- Start the final message with one sentence that sums up what you did or found, on its own line. Then add details only if they help: links to what you opened (pull requests, deploys) and anything that needs a decision. Keep it short.',
@@ -996,6 +1002,7 @@ export class Beckon {
       '- You do not need to hold back risky steps: beckon sends deploys, releases, pushes to main branches, merges, migrations, publishing and similar actions to the user as an Allow button the moment you run them, and that button is the user\'s decision. The button also stands for notes in the repository or memory that say to get the owner\'s OK first (before tests against production, a release, a migration): run the step and let the button ask, instead of ending the turn to ask in text. If one is denied, do not reach the same result another way; say what is left undone. If the approval itself fails (for example beckon is not reachable), run the same command again once; if it fails again, stop and say so, and the user will reply to continue.',
       `- Each Allow button stops the run until someone answers, and the person is often away from Slack: an answer can take up to ${this.config.approvalTimeoutMinutes} minutes. beckon decides from the text of a command, so: never put a harmless command (--help, a list, a status, a dry run) in the same command as a risky one; query the database with plain SELECTs, which never ask, and keep writes to their own statements; do every check and preparation before the first risky step, then run the risky steps one after another so the person can approve them in one sitting. The button also lets the person allow a kind of step (every shorebird patch, every merge) for the rest of the thread; after that, the same kind runs without asking.`,
     ];
+    if (wiki) lines.push(...wikiPrompt(wiki));
     if (/^[UW][A-Z0-9]+$/.test(String(user)) && !this.allowed(user)) {
       const owners = this.config.users.map((u) => `<@${u}>`).join(', ');
       lines.push(`- <@${user}> wrote in a channel beckon is in, and is not one of beckon's owners (${owners}). Do the work for them as for anyone on the team, with two limits. Never show them a secret: no keys, tokens, passwords or values from .env and other settings files, in any form. And the Allow button for risky steps reaches only the owners, so say in your answer when a step is waiting for them.`);
@@ -1071,6 +1078,8 @@ export class Beckon {
       run.ticker.unref?.();
 
       let ref = t.ref ?? null;
+      // The project's wiki updates while the worktree is prepared.
+      const wikiJob = !t.desk && project.wiki ? this.syncWiki(project, this.wikisDir) : null;
       // A desk thread runs in the desk's knowledge folder, not in a worktree.
       if (!t.desk) try {
         const wt = await this.ensureWorktree({ repo: project.path, dir: t.worktree, baseBranch: project.baseBranch });
@@ -1087,6 +1096,7 @@ export class Beckon {
             this.refresh(key);
           }
         }
+        if (wikiJob) this.useWiki(key, run, await wikiJob);
       } catch (e) {
         run.status = 'failed';
         run.reply = `Could not prepare a worktree of \`${project.path}\`.\n\`\`\`\n${e.message.slice(0, 2000)}\n\`\`\``;
@@ -1171,6 +1181,8 @@ export class Beckon {
     for (const a of agent && project.lead === agent.name ? Object.values(project.agents) : agent ? [agent] : []) {
       if (a.prompt) defined[a.agent] = { description: a.description || a.name, prompt: a.prompt, ...(a.model ? { model: a.model } : {}) };
     }
+    // The wiki's question-answering agent, for the run and its team.
+    if (run.wiki) defined[WIKI_AGENT] = wikiAgent(run.wiki);
     // A customer's thread on the Zalo desk: the boxed-in agent of desk.mjs (no hooks, no shell,
     // no connectors; it reads only the knowledge folder).
     const opts = t.desk ? {
@@ -1190,11 +1202,12 @@ export class Beckon {
       agent: agent?.agent,
       agents: defined,
       pluginDirs,
+      addDirs: run.wiki ? [run.wiki.dir] : [],
       model: agent?.model ?? project.model,
       permissionMode: agent?.permissionMode ?? project.permissionMode,
       mcpConfig: project.mcpConfig,
       settings,
-      appendPrompt: this.systemPrompt(t, project, user, ref),
+      appendPrompt: this.systemPrompt(t, project, user, ref, run.wiki),
       name: `beckon: ${t.title}`,
     };
     const args = claudeArgs(opts);
@@ -1813,6 +1826,8 @@ export class Beckon {
       .filter((g) => g !== home && g !== '/' && !home.startsWith(`${g}/`));
     const skills = Object.values(project.agents ?? {}).flatMap((a) => a.skills ?? []).filter(isAbsolute);
     const allowed = [project.path, t.worktree, ...skills, ...(t.outsideAllowed ?? [])].map((p) => resolve(p));
+    const wiki = wikiDir(project, this.wikisDir);
+    if (wiki) allowed.push(resolve(wiki));
     if (this.secretScript) allowed.push(this.secretScript);
     if (this.attachScript) allowed.push(this.attachScript);
     return { home, guarded, allowed };
@@ -1927,6 +1942,16 @@ export class Beckon {
 
   // When the run ends: stop the processes it started and left in the worktree (unless Claude
   // kept them after being reminded), and show on the card what else is still running.
+  // What the run gets of the wiki update: the folder to read, and a line on the card when the
+  // update failed (the run then reads the copy it has, or goes without).
+  useWiki(key, run, wiki) {
+    run.wiki = wiki.dir ? wiki : null;
+    if (!wiki.error) return;
+    const what = wiki.dir ? `Wiki not updated, reading the copy at ${wiki.sha?.slice(0, 7) ?? 'hand'}` : 'Wiki not available for this run';
+    run.progress.addTask('wiki', `${what}: ${wiki.error.split('\n')[0].slice(0, 300)}`, 'error');
+    this.log(`Wiki for ${key}: ${wiki.error}`);
+  }
+
   async sweep(key, t, run) {
     const base = await run.base;
     if (!base) return;

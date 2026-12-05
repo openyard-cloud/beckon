@@ -19,7 +19,7 @@ export function hookSettings({ nodePath, hookScript, timeoutSeconds, contextWind
   };
 }
 
-export function claudeArgs({ sessionId, resume, fork = false, model, permissionMode, settings, appendPrompt, systemPrompt = null, tools = null, strictMcp = false, noChrome = false, name, mcpConfig, agent, agents = null, pluginDirs = [] }) {
+export function claudeArgs({ sessionId, resume, fork = false, model, permissionMode, settings, appendPrompt, systemPrompt = null, tools = null, strictMcp = false, noChrome = false, name, mcpConfig, agent, agents = null, pluginDirs = [], addDirs = [] }) {
   // Input as stream-json too: messages written to stdin while the run works reach it mid-turn.
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json'];
   if (resume) {
@@ -37,6 +37,8 @@ export function claudeArgs({ sessionId, resume, fork = false, model, permissionM
   if (agents && Object.keys(agents).length) args.push('--agents', JSON.stringify(agents));
   if (agent) args.push('--agent', agent);
   for (const dir of pluginDirs) args.push('--plugin-dir', dir);
+  // Folders outside the worktree the run reads without a permission prompt (the project's wiki).
+  for (const dir of addDirs) args.push('--add-dir', dir);
   if (model) args.push('--model', model);
   if (permissionMode) args.push('--permission-mode', permissionMode);
   args.push('--disallowedTools', 'AskUserQuestion');
