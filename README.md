@@ -286,6 +286,8 @@ beckon can answer the customers who write to your Zalo Official Account (OA), wi
    - `refresh-token`: from API Explorer, with "OA Access Token" for your OA.
 
    They are kept in `~/.beckon/zalo.json` (mode 600). A refresh token lasts 3 months and every refresh replaces it; beckon keeps the newest. `beckon zalo status` says which keys are set (never their values) and whether the token works.
+
+   **When another program already uses the OA's token**, for example to send ZNS messages, don't give beckon a refresh token of its own. A refresh token works once, so two programs refreshing on their own break each other's chain. Zalo also lets an OA authorize only so many apps, so a second app may be refused (error -14084). Instead, have that program hand out the token: a URL that takes a `POST` with the header `x-beckon-key` and the body `{"stale": "<token Zalo just rejected>"}` (or `{}`), and answers `{"access_token": "...", "expires_at": "<ISO time>"}`. Then set `token-url` and `token-key` in place of `app-secret` and `refresh-token`. beckon still needs `oa-secret`, to check the webhook's signatures.
 3. Add `zalo` to the config, invite beckon to the desk channel, and restart beckon.
 
 Zalo lets an OA answer a customer for free within 48 hours of their last message, and at a small fee up to 7 days after it; after that it cannot. The agent answers at once, so it stays inside that window. Your OA's package must include the Open API.

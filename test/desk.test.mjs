@@ -250,3 +250,31 @@ test('the OA token refreshes once, keeps the new refresh token, and retries a ca
   assert.equal(send.url, 'https://openapi.zalo.me/v3.0/oa/message/cs');
   assert.deepEqual(JSON.parse(send.init.body), { recipient: { user_id: 'Z1' }, message: { text: 'hi' } });
 });
+
+test('with token-url the OA token comes from that URL, and a refused one is reported as stale', async () => {
+  const file = join(tempDir(), 'zalo.json');
+  setKey(file, 'oa-secret', 'O');
+  assert.deepEqual(setKey(file, 'token-url', 'https://example.test/token'), ['token-key']);
+  assert.deepEqual(setKey(file, 'token-key', 'K'), []);
+  assert.throws(() => setKey(file, 'token-url', 'http://plain.test'), /https/);
+  const asked = [];
+  let issued = 0;
+  const fetchImpl = async (url, init) => {
+    if (String(url) === 'https://example.test/token') {
+      asked.push({ key: init.headers['x-beckon-key'], body: JSON.parse(init.body) });
+      issued++;
+      return { ok: true, status: 200, json: async () => ({ access_token: `T${issued}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }) };
+    }
+    const stale = init.headers.access_token === 'T1';
+    return { ok: true, status: 200, json: async () => (stale ? { error: -216, message: 'Access token is invalid' } : { error: 0, data: {} }) };
+  };
+  const oa = new ZaloOA({ file, fetchImpl });
+  assert.equal(await oa.token(), 'T1');
+  assert.equal(await oa.token(), 'T1', 'kept until it runs out');
+  await oa.sendText('Z1', 'hi');
+  assert.deepEqual(asked, [{ key: 'K', body: {} }, { key: 'K', body: { stale: 'T1' } }]);
+  assert.equal(loadKeys(file).refreshToken, undefined, 'no refresh token is held');
+
+  const refusing = new ZaloOA({ file, fetchImpl: async () => ({ ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) }) });
+  await assert.rejects(refusing.token(), /token-url: unauthorized/);
+});

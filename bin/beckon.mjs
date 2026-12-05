@@ -19,7 +19,8 @@ Usage:
   beckon service uninstall
   beckon service status
   beckon zalo set <key>       store a Zalo OA key, read from the input (app-id, app-secret,
-                              oa-secret, refresh-token); for example through beckon-secret --run
+                              oa-secret, refresh-token, or token-url and token-key when another
+                              program holds the OA token); for example through beckon-secret --run
   beckon zalo status          which Zalo keys are set (never their values) and whether the token works
 
 Options for "service install":
@@ -116,7 +117,7 @@ Next (or run "beckon init" in a terminal to be guided through these):
       return;
     }
     case 'zalo': {
-      const { setKey, ZaloOA, ZALO_KEYS } = await import('../src/zalo.mjs');
+      const { setKey, ZaloOA } = await import('../src/zalo.mjs');
       const file = `${homePaths(beckonHome()).home}/zalo.json`;
       if (sub === 'set' && rest[0]) {
         // The value comes on the input only, never as an argument (which other programs can see).
@@ -127,7 +128,7 @@ Next (or run "beckon init" in a terminal to be guided through these):
       } else if (sub === 'status') {
         const oa = new ZaloOA({ file });
         const missing = oa.missing();
-        console.log(Object.keys(ZALO_KEYS).map((k) => `${k}: ${missing.includes(k) ? 'missing' : 'set'}`).join('\n'));
+        console.log(oa.needed().map((k) => `${k}: ${missing.includes(k) ? 'missing' : 'set'}`).join('\n'));
         if (!missing.filter((k) => k !== 'oa-secret').length) {
           try {
             await oa.token();
