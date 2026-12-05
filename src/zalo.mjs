@@ -130,6 +130,11 @@ export class ZaloOA {
     return missingOf(this.keys);
   }
 
+  /** The keys this way of getting the token needs (token-url or a refresh token of its own). */
+  needed() {
+    return needed(this.keys);
+  }
+
   verify(body, signature) {
     return signedByZalo(body, signature, this.keys.oaSecret);
   }
