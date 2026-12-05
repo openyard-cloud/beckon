@@ -1503,3 +1503,50 @@ test('a member waiting on its own background work stays lit, and keeps its one l
     await close();
   }
 });
+
+test('a project with a wiki: the run reads it without asking and is told to start there', async () => {
+  const wiki = join(tempDir('beckon-wiki-'), 'app-wiki');
+  mkdirSync(wiki);
+  writeFileSync(join(wiki, 'index.md'), '# Wiki\n');
+  const synced = [];
+  const { beckon, claudeRuns, done, close } = await setup({
+    config: { projects: { proj: { path: tempDir(), channels: ['#proj'], wiki } } },
+    beckonOptions: { syncWiki: async (project, wikisDir) => { synced.push([project.name, wikisDir]); return { dir: wiki, sha: 'abcdef1234', error: null }; } },
+  });
+  await beckon.handleEvent(mention('how does signup work?'));
+  await done();
+  const [run] = claudeRuns();
+  assert.equal(synced.length, 1);
+  assert.equal(run.argv[run.argv.indexOf('--add-dir') + 1], wiki);
+  const prompt = run.argv[run.argv.indexOf('--append-system-prompt') + 1];
+  assert.ok(prompt.includes(`code wiki at ${wiki} (wiki commit abcdef1)`));
+  assert.ok(prompt.includes(join(wiki, 'index.md')));
+  const t = Object.values(beckon.state.threads)[0];
+  const { allowed } = beckon.scopeOf(t, beckon.config.projects.proj);
+  assert.ok(allowed.includes(wiki), 'reading the wiki does not ask for the Allow button');
+  await close();
+});
+
+test('a wiki that could not be updated is said on the card, and the run still goes', async () => {
+  const { beckon, slack, claudeRuns, done, close } = await setup({
+    config: { projects: { proj: { path: tempDir(), channels: ['#proj'], wiki: 'git@github.com:you/app-wiki.git' } } },
+    beckonOptions: { syncWiki: async () => ({ dir: null, sha: null, error: 'git clone: Repository not found.' }) },
+  });
+  await beckon.handleEvent(mention('hello'));
+  await done();
+  const [run] = claudeRuns();
+  assert.ok(!run.argv.includes('--add-dir'));
+  assert.ok(!run.argv[run.argv.indexOf('--append-system-prompt') + 1].includes('code wiki'));
+  assert.ok(JSON.stringify(slack.posts()).includes('Wiki not available for this run: git clone: Repository not found.'));
+  await close();
+});
+
+test('a project without a wiki runs as before', async () => {
+  let called = false;
+  const { beckon, claudeRuns, done, close } = await setup({ beckonOptions: { syncWiki: async () => { called = true; return { dir: null, sha: null, error: null }; } } });
+  await beckon.handleEvent(mention('hello'));
+  await done();
+  assert.equal(called, false);
+  assert.ok(!claudeRuns()[0].argv.includes('--add-dir'));
+  await close();
+});

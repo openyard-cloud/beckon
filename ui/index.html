@@ -688,7 +688,8 @@ function projectSettings(name) {
     group('Kho mã', [
       f(p, 'path', 'Thư mục', 'git repository của project', 'text', { mono: true, placeholder: '~/code/myapp' }),
       f(p, 'baseBranch', 'Nhánh gốc', null, 'text', { mono: true, placeholder: 'nhánh mặc định của remote' }),
-      f(p, 'setup', 'Lệnh setup', 'chạy khi tạo worktree mới', 'text', { mono: true, placeholder: 'npm ci' })]),
+      f(p, 'setup', 'Lệnh setup', 'chạy khi tạo worktree mới', 'text', { mono: true, placeholder: 'npm ci' }),
+      f(p, 'wiki', 'Wiki code', 'git URL (beckon giữ bản clone, kéo mới trước mỗi lượt) hoặc thư mục; Claude đọc trước khi đọc code', 'text', { mono: true, placeholder: 'https://github.com/you/myapp-wiki.git' })]),
     group('Slack', [f(p, 'channels', 'Kênh', 'tên hoặc ID, cách nhau bằng dấu phẩy', 'list', { mono: true, placeholder: '#myapp, C0123ABC' })]),
     keys.length ? group('Đội', [
       f(p, 'lead', 'Lead', 'lên kế hoạch và điều phối các agent khác', 'select', { options: keys, blank: '(không)' }),
